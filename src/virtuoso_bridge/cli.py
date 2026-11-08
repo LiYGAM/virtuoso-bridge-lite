@@ -2000,6 +2000,9 @@ def _make_ssh_runner() -> tuple["SSHRunner | None", str]:
 
 def cli_load(*, file: str, timeout: float = 60, quiet: bool = False,
              expected_sha256: str | None = None, expected_context: str | None = None,
+             expected_environment: str | None = None, request_id: str | None = None,
+             expected_bundle: str | None = None,
+             prepared_receipt: str | None = None,
              lib: str | None = None, cell: str | None = None, view: str = "layout",
              save: bool = False, require_window: bool = False) -> int:
     """Execute a SKILL .il file in the running Virtuoso session.
@@ -2040,6 +2043,15 @@ def cli_load(*, file: str, timeout: float = 60, quiet: bool = False,
         options["expected_sha256"] = expected_sha256
     if expected_context is not None:
         options["expected_context"] = json.loads(Path(expected_context).read_text(encoding="utf-8-sig"))
+    if expected_environment is not None:
+        options["expected_environment"] = json.loads(Path(expected_environment).read_text(encoding="utf-8-sig"))
+    if request_id is not None:
+        options["request_id"] = request_id
+    if prepared_receipt is not None:
+        options["prepared_receipt_path"] = prepared_receipt
+    if expected_bundle is not None:
+        manifest = json.loads(Path(expected_bundle).read_text(encoding="utf-8-sig"))
+        options["expected_files"] = {str(Path(r["snapshot_path"]).resolve()): r["sha256"] for r in manifest["files"]}
     if lib is not None or cell is not None:
         if not lib or not cell:
             raise ValueError("Both --lib and --cell are required")
@@ -2063,7 +2075,7 @@ def cli_load(*, file: str, timeout: float = 60, quiet: bool = False,
 def cli_eval(*, skill: str | None, stdin: bool, timeout: float = 60,
              quiet: bool = False,
              operation_class: OperationClass = OperationClass.UNKNOWN,
-             expected_context: str | None = None) -> int:
+             expected_context: str | None = None, expected_environment: str | None = None) -> int:
     """Execute a SKILL expression in the running Virtuoso session.
 
     Companion to :func:`cli_load` for one-liners and round-trip checks
@@ -2106,6 +2118,10 @@ def cli_eval(*, skill: str | None, stdin: bool, timeout: float = 60,
     # The newlines also force the daemon onto its multi-line code path
     # (temp-file + load), which handles `progn` reliably.
     wrapped = f"progn(\n{skill}\n)"
+    if expected_environment is not None:
+        from pathlib import Path
+        from virtuoso_bridge.virtuoso.environment import guard_environment
+        wrapped = guard_environment(wrapped, json.loads(Path(expected_environment).read_text(encoding="utf-8-sig")))
     if expected_context is not None:
         from pathlib import Path
         from virtuoso_bridge.virtuoso.development import guard_context
@@ -2128,11 +2144,32 @@ def cli_eval(*, skill: str | None, stdin: bool, timeout: float = 60,
     return 0 if result.status == ExecutionStatus.SUCCESS else 1
 
 
+def cli_tools(name=None, input_file=None, *, timeout=30, request_id=None):
+    from pathlib import Path
+    from virtuoso_bridge.semantic_tools import catalogue, invoke_tool
+    if name is None:
+        print(json.dumps(catalogue(), ensure_ascii=False, indent=2))
+        return 0
+    values = json.loads(Path(input_file).read_text(encoding="utf-8-sig")) if input_file else {}
+    _load_cli_env()
+    from virtuoso_bridge import VirtuosoClient
+    client = VirtuosoClient.from_env(profile=_get_cli_profile()) if name != "report.export" else None
+    result = invoke_tool(client, name, values, timeout=timeout, request_id=request_id)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    failed = result.get("status") in {"error", "failed"} or result.get("verification", {}).get("status") == "failed"
+    failed = failed or bool(result.get("application", {}).get("failed"))
+    return 1 if failed else 0
+
+
 def cli_development(action, *, timeout=15, limit=50, output=None):
     _load_cli_env()
     from virtuoso_bridge import VirtuosoClient
     client = VirtuosoClient.from_env(profile=_get_cli_profile())
-    result = client.editor_context(limit=limit, timeout=timeout) if action == "context" else client.loaded_scripts(timeout=timeout)
+    if action == "environment":
+        from virtuoso_bridge.virtuoso.environment import environment_context
+        result = environment_context(client, timeout=timeout)
+    else:
+        result = client.editor_context(limit=limit, timeout=timeout) if action == "context" else client.loaded_scripts(timeout=timeout)
     if output:
         from pathlib import Path
         destination = Path(output)
@@ -2283,13 +2320,25 @@ def _decode_keyboard_text(value: str) -> str:
         raise argparse.ArgumentTypeError("invalid base64 UTF-8 text") from exc
 
 
+def cli_input_targets(pid):
+    _load_cli_env()
+    from virtuoso_bridge.virtuoso import x11
+    runner, user = _make_ssh_runner()
+    try:
+        print(json.dumps(x11.input_targets(runner, user, pid=pid, profile=_get_cli_profile()), ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+        return 1
+
+
 def cli_window_input(*, window_id: str, expect_title: str, action: str,
                      x: int, y: int, button: int, to_x: int | None,
                      to_y: int | None, allow_live: bool, dry_run: bool,
                      settle_ms: int, hold_ms: int, drag_duration_ms: int,
                      drag_steps: int, postcondition: str,
                      post_expect_title: str | None, text: str | None = None,
-                     key: str | None = None) -> int:
+                     key: str | None = None, **input_options) -> int:
     """Perform one explicitly confirmed, bounds-checked X11 pointer action."""
     _load_cli_env()
     from virtuoso_bridge.virtuoso import x11
@@ -2316,6 +2365,7 @@ def cli_window_input(*, window_id: str, expect_title: str, action: str,
         postcondition=postcondition,
         post_expect_title=post_expect_title,
         profile=_get_cli_profile(),
+        **input_options,
     )
     print(json.dumps(results, ensure_ascii=False, default=str))
     return 0 if results and not any("error" in item for item in results) else 1
@@ -2331,7 +2381,8 @@ def cli_bootstrap(*, window_id: str, timeout: int = 12) -> int:
 
     profile = _get_cli_profile()
     state = SSHClient.read_state(profile)
-    setup_path = str((state or {}).get("setup_path") or "")
+    setup_path = str((state or {}).get("bootstrap_path") or (state or {}).get("compat_setup_path")
+                     or (state or {}).get("setup_path") or "")
     if not setup_path:
         print("No generated setup file is recorded. Run `virtuoso-bridge start` first.")
         return 1
@@ -2892,7 +2943,28 @@ def cli_export_visio() -> int:
     return 0
 
 
-def cli_screen(output=None, display=None, window_id=None) -> int:
+def cli_record(args) -> int:
+    """Record desktop without acquiring a SKILL session or input lease."""
+    _load_cli_env()
+    from virtuoso_bridge.virtuoso.recording import record
+    from uuid import uuid4
+    if args.command == 'record-start' and not args.recording_id:
+        args.recording_id = uuid4().hex
+    runner, user = _make_ssh_runner()
+    try:
+        result = record(runner, user, args.command.removeprefix('record-'),
+                        profile=_get_cli_profile(), recording_id=args.recording_id,
+                        display=args.display, expected_pid=args.expected_pid,
+                        duration=args.duration, fps=args.fps, max_mib=args.max_mib,
+                        output=args.output)
+        print(json.dumps(result))
+        return 1 if result['status'] in ('failed', 'lost', 'error') else 0
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(json.dumps({'status':'error', 'recording_id':args.recording_id, 'error':str(exc), 'skill_executed':False}))
+        return 1
+
+
+def cli_screen(output=None, display=None, window_id=None, expected_pid=None) -> int:
     """Capture desktop independently of the daemon and SKILL channel."""
     _load_cli_env()
     from virtuoso_bridge.virtuoso.x11 import capture_screen
@@ -2901,7 +2973,7 @@ def cli_screen(output=None, display=None, window_id=None) -> int:
     runner, user = _make_ssh_runner()
     output = output or artifact_dir("screenshots") / ("desktop-" + uuid4().hex + ".png")
     try:
-        result = capture_screen(runner, user, output, profile=_get_cli_profile(), display=display, window_id=window_id)
+        result = capture_screen(runner, user, output, profile=_get_cli_profile(), display=display, window_id=window_id, expected_pid=expected_pid)
         print(json.dumps(result))
         return 0
     except (OSError, RuntimeError, ValueError) as exc:
@@ -3148,6 +3220,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_load.add_argument("file", help="Path to the .il file to execute")
     sp_load.add_argument("--expected-sha256", default=None, help="Refuse if the captured source differs from this SHA256")
     sp_load.add_argument("--expected-context", default=None, help="JSON context file checked in the load request")
+    sp_load.add_argument("--expected-environment", default=None, help="Observed runtime identity checked in the load request")
+    sp_load.add_argument("--request-id", default=None, help="Preallocated request identity for durable workflows")
+    sp_load.add_argument("--expected-bundle", default=None, help="Snapshot manifest binding all declared dependencies")
+    sp_load.add_argument("--prepared-receipt", default=None, help="Persist the exact request binding before dispatch")
     sp_load.add_argument("--lib", default=None, help="Explicit database target library")
     sp_load.add_argument("--cell", default=None, help="Explicit database target cell")
     sp_load.add_argument("--view", default="layout")
@@ -3202,8 +3278,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp_eval.add_argument("--quiet", action="store_true",
                          help="Suppress JSON output; only the exit code is reported")
     sp_eval.add_argument("--expected-context", default=None, help="JSON context file checked before execution")
+    sp_eval.add_argument("--expected-environment", default=None, help="Observed runtime identity checked in the eval request")
 
-    for name in ("context", "loaded-scripts"):
+    subparsers.add_parser("tool-catalog", help="List executable semantic tools and input schemas")
+    sp_tools = subparsers.add_parser("tool-call", help="Invoke one semantic tool using JSON inputs")
+    sp_tools.add_argument("tool")
+    sp_tools.add_argument("--input", default=None)
+    sp_tools.add_argument("--request-id", default=None)
+    sp_tools.add_argument("--timeout", type=_positive_finite_timeout, default=30)
+    sp_tools.add_argument("-p", "--profile", default=None)
+    sp_tools.add_argument("--env", default=None)
+
+    for name in ("context", "loaded-scripts", "environment"):
         sp = subparsers.add_parser(name, help="Read editor context or managed script load receipts as JSON")
         sp.add_argument("-p", "--profile", default=None)
         sp.add_argument("--env", default=None)
@@ -3230,10 +3316,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp_inspect.add_argument("-p", "--profile", default=None, help="Connection profile")
     sp_inspect.add_argument("--env", default=None, help="Explicit .env file path")
 
+    for action in ('start', 'status', 'stop', 'fetch'):
+        sp_record = subparsers.add_parser('record-' + action, help='Desktop recording: ' + action)
+        sp_record.add_argument('--recording-id', default=None)
+        sp_record.add_argument('--display', default=None)
+        sp_record.add_argument('--expected-pid', type=int, default=None)
+        sp_record.add_argument('--duration', type=int, default=300)
+        sp_record.add_argument('--fps', type=int, default=10)
+        sp_record.add_argument('--max-mib', type=int, default=128)
+        sp_record.add_argument('-o', '--output', default=None)
+        sp_record.add_argument('-p', '--profile', default=None)
+        sp_record.add_argument('--env', default=None)
+
     sp_screen = subparsers.add_parser("screen", help="Capture X11 desktop without SKILL")
     sp_screen.add_argument("-o", "--output", default=None)
     sp_screen.add_argument("--display", default=None)
     sp_screen.add_argument("--window-id", default=None)
+    sp_screen.add_argument("--expected-pid", type=int, default=None)
     sp_screen.add_argument("-p", "--profile", default=None)
     sp_screen.add_argument("--env", default=None)
 
@@ -3269,20 +3368,32 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dismiss_window.add_argument("--env", default=None,
                                    help="Explicit .env file path (highest priority)")
 
+    sp_input_targets = subparsers.add_parser("input-targets", help="List mapped windows owned by one Virtuoso PID")
+    sp_input_targets.add_argument("--pid", type=int, required=True)
+    sp_input_targets.add_argument("-p", "--profile", default=None)
+    sp_input_targets.add_argument("--env", default=None)
     sp_window_input = subparsers.add_parser(
         "window-input",
-        help="Send an explicitly confirmed XTest pointer action to one Virtuoso child window",
+        help="Send explicitly confirmed input to one Virtuoso window",
     )
-    sp_window_input.add_argument("window_id", help="Child id reported by list-windows")
+    sp_window_input.add_argument("window_id", help="Window id from input-targets (preferred) or list-windows")
+    sp_window_input.add_argument("--audit-context-base64", help=argparse.SUPPRESS)
     sp_window_input.add_argument("--expect-title", required=True,
                                  help="Required substring of the currently discovered child title")
-    sp_window_input.add_argument("--action", required=True, choices=["move", "click", "drag", "text", "key"],
+    sp_window_input.add_argument("--action", required=True, choices=["move", "click", "double-click", "scroll", "drag", "text", "key"],
                                  help="Pointer action to perform")
+    for flag, typ, default in (("backend", str, "xtest"), ("expected-pid", int, None),
+                               ("expected-parent", str, None), ("modifiers", str, ""),
+                               ("scroll-steps", int, 1), ("click-interval-ms", int, 100),
+                               ("post-timeout-ms", int, 0)):
+        sp_window_input.add_argument("--" + flag, type=typ, default=default)
     keyboard_payload = sp_window_input.add_mutually_exclusive_group()
     keyboard_payload.add_argument("--text", help="1-256 printable ASCII characters")
     keyboard_payload.add_argument("--text-base64", dest="text", type=_decode_keyboard_text,
                                   help="Base64 UTF-8 transport for shell wrappers")
     sp_window_input.add_argument("--key", help="Named key or chord, e.g. Tab or Ctrl+A")
+    sp_window_input.add_argument("--observe-window-id", help="Owned transient popup to observe after Escape to its focused parent")
+    sp_window_input.add_argument("--observe-title", help="Exact title of the observed popup")
     sp_window_input.add_argument("--x", type=int,
                                  help="Relative X coordinate inside the target window")
     sp_window_input.add_argument("--y", type=int,
@@ -3298,7 +3409,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_window_input.add_argument("--dry-run", action="store_true",
                                  help="Validate target and coordinates without sending XTest events")
     sp_window_input.add_argument("--settle-ms", type=int, default=50,
-                                 help="Delay before postcondition discovery (default: 50)")
+                                 help="Delay before input after target preparation (default: 50)")
     sp_window_input.add_argument("--hold-ms", type=int, default=0,
                                  help="Button hold time for click/drag (default: 0)")
     sp_window_input.add_argument("--drag-duration-ms", type=int, default=0,
@@ -3625,6 +3736,10 @@ def main(argv: list[str] | None = None) -> int:
             timeout=getattr(args, "timeout", 60),
             quiet=getattr(args, "quiet", False),
             expected_sha256=getattr(args, "expected_sha256", None),
+            expected_environment=getattr(args, "expected_environment", None),
+            expected_bundle=getattr(args, "expected_bundle", None),
+            prepared_receipt=getattr(args, "prepared_receipt", None),
+            request_id=getattr(args, "request_id", None),
             expected_context=getattr(args, "expected_context", None),
             lib=getattr(args, "lib", None), cell=getattr(args, "cell", None), view=getattr(args, "view", "layout"),
             save=getattr(args, "save", False), require_window=getattr(args, "require_window", False),
@@ -3636,10 +3751,18 @@ def main(argv: list[str] | None = None) -> int:
             quiet=getattr(args, "quiet", False),
             operation_class=getattr(args, "operation_class", OperationClass.UNKNOWN),
             expected_context=getattr(args, "expected_context", None),
+            expected_environment=getattr(args, "expected_environment", None),
         ),
         "context": lambda: cli_development("context", timeout=args.timeout, limit=args.limit, output=args.output),
+        "environment": lambda: cli_development("environment", timeout=args.timeout, output=args.output),
+        "tool-catalog": cli_tools,
+        "tool-call": lambda: cli_tools(args.tool, args.input, timeout=args.timeout, request_id=args.request_id),
         "loaded-scripts": lambda: cli_development("loaded-scripts", timeout=args.timeout, output=args.output),
-        "screen": lambda: cli_screen(getattr(args, "output", None), getattr(args, "display", None), getattr(args, "window_id", None)),
+        "record-start": lambda: cli_record(args),
+        "record-status": lambda: cli_record(args),
+        "record-stop": lambda: cli_record(args),
+        "record-fetch": lambda: cli_record(args),
+        "screen": lambda: cli_screen(getattr(args, "output", None), getattr(args, "display", None), getattr(args, "window_id", None), getattr(args, "expected_pid", None)),
         "dismiss-dialog": lambda: cli_dismiss_dialog(legacy_bulk=getattr(args, "legacy_bulk", False)),
         "inspect-dialogs": lambda: cli_inspect_dialogs(
             pid=args.pid, display=args.display, ciw_window=args.ciw_window,
@@ -3654,7 +3777,14 @@ def main(argv: list[str] | None = None) -> int:
             action=getattr(args, "action", "enter"),
             display=getattr(args, "display", None),
         ),
+        "input-targets": lambda: cli_input_targets(args.pid),
         "window-input": lambda: cli_window_input(
+            **({'audit_context':json.loads(__import__('base64').b64decode(args.audit_context_base64))}
+               if args.audit_context_base64 else {}),
+            **{name: getattr(args, name) for name, default in
+               (("backend", "xtest"), ("expected_pid", None), ("expected_parent", None),
+                ("modifiers", ""), ("scroll_steps", 1), ("click_interval_ms", 100),
+                ("post_timeout_ms", 0), ("observe_window_id", None), ("observe_title", None)) if getattr(args, name, default) != default},
             window_id=getattr(args, "window_id"),
             expect_title=getattr(args, "expect_title"),
             action=getattr(args, "action"),
@@ -3750,8 +3880,9 @@ def main(argv: list[str] | None = None) -> int:
     if caught is not None:
         error_items.append(str(caught))
     structured_commands = {
+        "record-start", "record-status", "record-stop", "record-fetch",
         "connect", "status", "deployment-status", "session-status", "list-windows", "windows",
-        "window-input", "dismiss-dialog", "dismiss-window", "request-status", "request-await",
+        "input-targets", "window-input", "dismiss-dialog", "dismiss-window", "request-status", "request-await",
         "request-reconcile", "eval", "load", "autoload", "recovery",
     }
     if parsed is None and not exit_code and args.command in structured_commands:

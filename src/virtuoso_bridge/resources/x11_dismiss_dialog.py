@@ -13,7 +13,9 @@ DISPLAY auto-detected from running virtuoso process if omitted.
 Exit codes: 0 = dialogs found/dismissed, 1 = no dialogs found, 2 = error
 """
 import ctypes
+import contextlib
 import ctypes.util
+import hashlib
 import json
 import os
 import re
@@ -42,6 +44,7 @@ KNOWN_MODAL_ACTIONS = {
 _INSPECTION_TIMEOUT_SECONDS = 2.0
 _INSPECTION_TOTAL_TIMEOUT_SECONDS = 15.0
 _MAX_INSPECTION_WINDOWS = 1024
+_ACTIVE_INPUT_FENCE_FD = None
 _MAX_OWNERSHIP_DEPTH = 16
 _MAX_ROOT_WINDOW_CHILDREN = 16384
 _MAX_FRAME_SEARCH_DEPTH = 8
@@ -212,7 +215,7 @@ def _read_window_info(win_id):
     return {"geometry": geometry, "mapped": mapped}
 
 
-WINDOW_INPUT_ACTIONS = ("move", "click", "drag", "text", "key")
+WINDOW_INPUT_ACTIONS = ("move", "click", "double-click", "scroll", "drag", "text", "key")
 
 
 def keyboard_chords(action, text=None, key=None):
@@ -221,7 +224,9 @@ def keyboard_chords(action, text=None, key=None):
              "Esc": "Escape", "Escape": "Escape", "Backspace": "BackSpace",
              "Delete": "Delete", "Left": "Left", "Right": "Right",
              "Up": "Up", "Down": "Down", "Home": "Home", "End": "End",
-             "Space": "space"}
+             "Space": "space", "PageUp": "Prior", "PageDown": "Next",
+             "Insert": "Insert"}
+    names.update(("F%d" % i, "F%d" % i) for i in range(1, 13))
     if action == "text":
         if key is not None or not text or len(text) > 256:
             raise ValueError("text requires 1-256 printable ASCII characters and no key")
@@ -232,11 +237,11 @@ def keyboard_chords(action, text=None, key=None):
         if text is not None or not key:
             raise ValueError("key requires one named key/chord and no text")
         parts = key.split("+")
-        mods = {"Ctrl": "Control_L", "Shift": "Shift_L", "Alt": "Alt_L"}
-        if len(parts) > 4 or len(set(parts[:-1])) != len(parts[:-1]):
+        mods = {"Ctrl": "Control_L", "Shift": "Shift_L", "Alt": "Alt_L", "Super": "Super_L"}
+        if len(parts) > 5 or len(set(parts[:-1])) != len(parts[:-1]):
             raise ValueError("invalid key modifiers")
         if any(p not in mods for p in parts[:-1]):
-            raise ValueError("supported modifiers: Ctrl, Shift, Alt")
+            raise ValueError("supported modifiers: Ctrl, Shift, Alt, Super")
         last = parts[-1]
         symbol = names.get(last)
         if symbol is None and len(last) == 1 and ord(last) < 128 and last.isalnum():
@@ -267,12 +272,21 @@ def _configure_keyboard_x11(xlib, xtst):
     xtst.XTestFakeKeyEvent.restype = ctypes.c_int
 
 
+class KeyboardFocusError(RuntimeError):
+    def __init__(self, focus, target, chain):
+        RuntimeError.__init__(self, "keyboard focus is outside target window; inspect focus and popup routing before choosing a delivery target")
+        self.observation = dict(focus=hex(focus), target=hex(target),
+                                ancestor_chain=[hex(item) for item in chain])
+
+
 def _keyboard_focus(xlib, dpy, target):
     focus, revert = ctypes.c_ulong(), ctypes.c_int()
     xlib.XGetInputFocus(dpy, ctypes.byref(focus), ctypes.byref(revert))
     original = focus.value
     current = original
+    chain = []
     for _ in range(64):
+        chain.append(current)
         if current == target:
             return original
         if current in (0, 1):
@@ -286,7 +300,27 @@ def _keyboard_focus(xlib, dpy, target):
         if not ok or parent.value == current:
             break
         current = parent.value
-    raise RuntimeError("keyboard focus is outside target window; click the intended field first")
+    raise KeyboardFocusError(original, target, chain)
+
+
+def _keyboard_input_focus(xlib, dpy, prepared, display, refresh_preflight):
+    target = int(prepared['window_id'], 0)
+    try:
+        return _keyboard_focus(xlib, dpy, target)
+    except KeyboardFocusError:
+        options = prepared.get('input_options', {})
+        parent = options.get('expected_parent')
+        # Explicit popup-parent routing never redirects to an arbitrary same-PID window.
+        if not parent or not options.get('expected_pid') or prepared['fingerprint'].get('transient_for') != parent:
+            raise
+        refreshed = refresh_preflight()
+        if refreshed['fingerprint'] != prepared['fingerprint']:
+            raise RuntimeError('popup changed before parent focus routing')
+        windows = input_targets(options['expected_pid'], display)
+        owner = _input_child_candidate(windows, parent)
+        if not owner or not owner.get('mapped'):
+            raise RuntimeError('popup parent is no longer a mapped owned window')
+        return _keyboard_focus(xlib, dpy, int(parent, 0))
 
 
 def _keyboard_idle(xlib, dpy, target):
@@ -327,11 +361,11 @@ def _keyboard_codes(xlib, dpy, chords):
     return result
 
 
-def send_keyboard_input(display, prepared, timing, refresh_preflight, dry_run=False):
+def send_keyboard_input(display, prepared, timing, refresh_preflight, dry_run=False, evidence=None):
     """Require existing target focus; release every injected key even on failure."""
     result = dict(prepared)
-    result.update(sent=False, events_sent=0, retry_safe=False)
-    dpy, held = None, []
+    result.update(sent=False, events_sent=0, retry_safe=False, completion="not-sent", verified=False)
+    dpy, held, backend = None, [], None
     try:
         xlib = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
         xtst = ctypes.cdll.LoadLibrary(ctypes.util.find_library("Xtst") or "libXtst.so.6")
@@ -340,8 +374,11 @@ def send_keyboard_input(display, prepared, timing, refresh_preflight, dry_run=Fa
         dpy = xlib.XOpenDisplay(display.encode("ascii"))
         if not dpy:
             raise RuntimeError("cannot open display")
+        backend = _InputBackend(prepared.get("input_options", {}).get("backend", "xtest"),
+                                display, xlib, xtst, dpy)
         target = int(prepared["window_id"], 0)
-        result["focus_before"] = hex(_keyboard_focus(xlib, dpy, target))
+        result["focus_before"] = hex(_keyboard_input_focus(xlib, dpy, prepared, display, refresh_preflight))
+        result['focus_parent'] = prepared.get('input_options', {}).get('expected_parent')
         _keyboard_idle(xlib, dpy, target)
         codes = _keyboard_codes(xlib, dpy, prepared["chords"])
         refreshed = refresh_preflight()
@@ -353,32 +390,47 @@ def send_keyboard_input(display, prepared, timing, refresh_preflight, dry_run=Fa
             return result
         if timing["settle_ms"]:
             time.sleep(timing["settle_ms"] / 1000.0)
+        if refresh_preflight()["fingerprint"] != prepared["fingerprint"]:
+            raise RuntimeError("target fingerprint changed")
         for chord in codes:
-            _keyboard_focus(xlib, dpy, target)
+            _keyboard_input_focus(xlib, dpy, prepared, display, refresh_preflight)
             _keyboard_idle(xlib, dpy, target)
+            backend.check()
             for code in chord:
                 held.append(code)
                 result["sent"] = True
-                _xtest_or_raise(xtst.XTestFakeKeyEvent, "XTestFakeKeyEvent", dpy, code, True, 0)
+                if evidence is not None: evidence.attempt()
+                backend.event(("key", code, True))
                 result["events_sent"] += 1
+                if evidence is not None: evidence.event_done()
             for code in reversed(chord):
-                _xtest_or_raise(xtst.XTestFakeKeyEvent, "XTestFakeKeyEvent", dpy, code, False, 0)
+                if evidence is not None: evidence.attempt()
+                backend.event(("key", code, False))
                 held.remove(code)
                 result["events_sent"] += 1
+                if evidence is not None: evidence.event_done()
             _sync_or_raise(xlib, dpy, "keyboard input")
+            backend.check()
             time.sleep(0.005)
         result["delivery"] = "events-sent; application effect requires separate verification"
+        result["completion"] = "events-sent"
     except Exception as exc:
         result["error"] = str(exc)
+        if isinstance(exc, KeyboardFocusError):
+            result['focus_at_refusal'] = exc.observation
         result["completion"] = "unknown" if result["sent"] else "not-sent"
     finally:
         if dpy:
             for code in reversed(held):
                 try:
-                    xtst.XTestFakeKeyEvent(dpy, code, False, 0)
-                except Exception:
-                    pass
-            xlib.XFlush(dpy)
+                    backend.event(("key", code, False), cleanup=True)
+                    result['events_sent'] += 1
+                    if evidence is not None: evidence.event_done()
+                except Exception as exc:
+                    result.setdefault("cleanup_errors", []).append(str(exc))
+            xlib.XSync(dpy, False)
+            if backend is not None:
+                backend.close()
             xlib.XCloseDisplay(dpy)
     return result
 WINDOW_INPUT_POSTCONDITIONS = (
@@ -392,7 +444,7 @@ def _input_child_candidate(windows, window_id):
     """Return a currently discovered child candidate, never its WM frame."""
     for candidate in windows or []:
         child_id = candidate.get("dismiss_id") or candidate.get("window_id")
-        if child_id == candidate.get("frame_id"):
+        if child_id == candidate.get("frame_id") and not candidate.get("owner_verified"):
             continue
         if child_id == window_id:
             return candidate
@@ -406,16 +458,18 @@ def _input_fingerprint(candidate):
         "frame_id": candidate.get("frame_id"),
         "title": candidate.get("title") or "",
         "class": list(candidate.get("class") or []),
+        "pid": candidate.get("pid"),
+        "transient_for": candidate.get("transient_for"),
     }
 
 
-def _capture_window_input_state(display, window_id):
+def _capture_window_input_state(display, window_id, expected_pid=None):
     """Capture a fresh discovery plus exact child xwininfo state."""
-    windows = discover_windows(display)
+    windows = input_targets(expected_pid, display) if expected_pid else discover_windows(display)
     candidate = _input_child_candidate(windows, window_id)
     if candidate is None:
         return {"found": False, "window_id": window_id}
-    info = _read_window_info(window_id)
+    info = candidate if expected_pid else _read_window_info(window_id)
     return {
         "found": True,
         "fingerprint": _input_fingerprint(candidate),
@@ -532,6 +586,7 @@ def preflight_window_input(windows, window_id, expect_title, action, x=None, y=N
         "geometry": {"x": root_x, "y": root_y, "w": width, "h": height},
         "relative": {"x": x, "y": y},
         "root": {"x": root_x + x, "y": root_y + y},
+        "popup_menu": bool(target.get("popup_menu")),
     }
     if chords is not None:
         if expect_title != title:
@@ -544,20 +599,9 @@ def preflight_window_input(windows, window_id, expect_title, action, x=None, y=N
 
 
 def build_window_input_events(prepared):
-    """Return the XTest event sequence for a validated pointer operation."""
-    root = prepared["root"]
-    action = prepared["action"]
-    button = prepared["button"]
-    events = [("motion", root["x"], root["y"])]
-    if action == "click":
-        events.extend([("button", button, True), ("button", button, False)])
-    elif action == "drag":
-        events.extend([
-            ("button", button, True),
-            ("motion", root["to_x"], root["to_y"]),
-            ("button", button, False),
-        ])
-    return events
+    """Return pointer events without their intervening timing delays."""
+    return [step[1] for step in build_window_input_schedule(prepared, _validate_window_input_timing())
+            if step[0] == "event"]
 
 
 def build_window_input_schedule(prepared, timing):
@@ -567,6 +611,13 @@ def build_window_input_schedule(prepared, timing):
     root = prepared["root"]
     schedule = [("event", ("motion", root["x"], root["y"]))]
     if action == "move":
+        return schedule
+    if action == "scroll":
+        steps = prepared.get("input_options", {}).get("scroll_steps", 1)
+        wheel = 4 if steps > 0 else 5
+        for _ in range(abs(steps)):
+            schedule.extend([("event", ("button", wheel, True)),
+                             ("event", ("button", wheel, False))])
         return schedule
     schedule.append(("event", ("button", button, True)))
     if timing["hold_ms"]:
@@ -584,7 +635,172 @@ def build_window_input_schedule(prepared, timing):
                 start_y + ((end_y - start_y) * step // steps),
             )))
     schedule.append(("event", ("button", button, False)))
+    if action == "double-click":
+        schedule.extend([
+            ("sleep", prepared.get("input_options", {}).get("click_interval_ms", 100)),
+            ("event", ("button", button, True)),
+            ("event", ("button", button, False)),
+        ])
     return schedule
+
+
+def validate_input_options(options=None):
+    """Reject unknown and unbounded options before touching the display."""
+    result = dict(backend="xtest", expected_pid=None, expected_parent=None,
+                  modifiers="", scroll_steps=1, click_interval_ms=100,
+                  post_timeout_ms=0, expected_geometry=None, expected_fingerprint=None,
+                  observe_window_id=None, observe_title=None)
+    if options is not None and not isinstance(options, dict):
+        raise ValueError("input options must be an object")
+    for name, value in (options or {}).items():
+        if name not in result:
+            raise ValueError("unknown input option: %s" % name)
+        result[name] = value
+    if result["backend"] not in ("xtest", "xdotool"):
+        raise ValueError("backend must be xtest or xdotool")
+    for name, low, high in (("scroll_steps", -100, 100),
+                            ("click_interval_ms", 20, 1000), ("post_timeout_ms", 0, 10000)):
+        value = result[name]
+        if isinstance(value, bool) or not isinstance(value, integer_types) or not low <= value <= high:
+            raise ValueError("%s must be an integer from %d to %d" % (name, low, high))
+    if not result["scroll_steps"]:
+        raise ValueError("scroll_steps cannot be zero")
+    pid = result["expected_pid"]
+    if pid is not None and (isinstance(pid, bool) or not isinstance(pid, integer_types) or pid <= 0):
+        raise ValueError("expected_pid must be a positive integer")
+    if result["expected_parent"] is not None:
+        if pid is None:
+            raise ValueError("expected_parent requires expected_pid")
+        result["expected_parent"] = _normalize_xid(result["expected_parent"])
+    if result['observe_window_id'] is not None or result['observe_title'] is not None:
+        if pid is None or not isinstance(result['observe_title'],string_types) or not result['observe_title'] or len(result['observe_title'])>512:
+            raise ValueError('Separate observation requires PID, window ID and exact title')
+        result['observe_window_id']=_normalize_xid(result['observe_window_id'])
+    modifiers = result["modifiers"]
+    if not isinstance(modifiers, string_types):
+        raise ValueError("modifiers must be a Ctrl+Shift+Alt+Super string")
+    parts = modifiers.split("+") if modifiers else []
+    if len(set(parts)) != len(parts) or any(p not in ("Ctrl", "Shift", "Alt", "Super") for p in parts):
+        raise ValueError("supported modifiers: Ctrl, Shift, Alt, Super (no duplicates)")
+    for field in ("expected_geometry", "expected_fingerprint"):
+        if result[field] is not None and not isinstance(result[field], dict):
+            raise ValueError("%s must be an object" % field)
+    return result
+
+
+def _input_inventory(pid, display=None):
+    """Build the bounded, normalized inventory shared by input and capture."""
+    validate_input_options({"expected_pid": pid})
+    if pid is None:
+        raise ValueError("input-targets requires a PID")
+    process_env = _read_process_x11_env(pid)
+    if display is not None and display != process_env["DISPLAY"]:
+        raise ValueError("DISPLAY disagrees with selected process")
+    display = _apply_x11_env(process_env)
+    records = {}
+    for raw in _inspect_window_inventory(display, process_env):
+        record = dict(raw)
+        for field in ("id", "frame_id", "transient_for", "client_leader"):
+            if record.get(field):
+                record[field] = _normalize_xid(record[field])
+        if record['id'] in records:
+            raise ValueError('duplicate window in input inventory')
+        records[record["id"]] = record
+    return records, display, process_env
+
+
+def input_targets(pid, display=None):
+    """Return mapped shells whose local Virtuoso ownership can be proved."""
+    records, display, process_env = _input_inventory(pid, display)
+    result = []
+    for record in records.values():
+        owner, reason = _resolve_window_owner(record["id"], records, pid, _local_hostnames(process_env))
+        if owner == pid and record.get("mapped"):
+            item = dict(record, window_id=record["id"], dismiss_id=record["id"],
+                        pid=pid, owner_verified=True, display=display)
+            result.append(item)
+    return sorted(result, key=lambda item: item["window_id"])
+
+
+def owned_window_proof(pid, display, window_id):
+    records, display, process_env = _input_inventory(pid, display)
+    window_id = _normalize_xid(window_id)
+    owner, reason = _resolve_window_owner(window_id, records, pid, _local_hostnames(process_env))
+    if owner != pid or not records.get(window_id, {}).get('mapped'):
+        raise ValueError(reason or 'window is not mapped and owned by selected process')
+    proof = {}
+    def visit(current):
+        if current in proof: return
+        proof[current] = records[current]
+        for field in ('transient_for', 'client_leader'):
+            if records[current].get(field): visit(records[current][field])
+    visit(window_id)
+    target = dict(records[window_id],window_id=window_id,dismiss_id=window_id,
+                  pid=pid,owner_verified=True,display=display)
+    return dict(target=target,ownership=[proof[k] for k in sorted(proof)])
+
+
+def _input_clock():
+    return getattr(time, "monotonic", time.time)()
+
+
+class _InputBackend(object):
+    """Explicit dispatch only; failures never trigger another backend."""
+    def __init__(self, name, display, xlib, xtst, dpy):
+        self.name, self.xlib, self.xtst, self.dpy = name, xlib, xtst, dpy
+        self.env = dict(os.environ, DISPLAY=display)
+        self.deadline = _input_clock() + 30
+        if name == "xdotool":
+            self._command(["version"])
+            xlib.XKeysymToString.argtypes = [ctypes.c_ulong]
+            xlib.XKeysymToString.restype = ctypes.c_char_p
+
+        self.x_error = False
+        self.error_callback = _X_ERROR_HANDLER(self._on_x_error)
+        self.previous_handler = xlib.XSetErrorHandler(ctypes.cast(self.error_callback, ctypes.c_void_p))
+
+    def _on_x_error(self, _display, _error):
+        self.x_error = True
+        return 0
+
+    def check(self):
+        self.xlib.XSync(self.dpy, False)
+        if self.x_error:
+            raise RuntimeError("X11 rejected an input or target request")
+
+    def close(self):
+        self.xlib.XSetErrorHandler(self.previous_handler)
+
+    def _command(self, args, cleanup=False):
+        remaining = 2 if cleanup else min(2, self.deadline - _input_clock())
+        if remaining <= 0:
+            raise RuntimeError("input backend deadline exhausted")
+        inherited = {} if _ACTIVE_INPUT_FENCE_FD is None else {'input_fence_fd': _ACTIVE_INPUT_FENCE_FD}
+        return _bounded_check_output(["xdotool"] + args, env=self.env, timeout=remaining, **inherited)
+
+    def event(self, event, cleanup=False):
+        if not cleanup and _input_clock() >= self.deadline:
+            raise RuntimeError("input backend deadline exhausted")
+        kind, first, second = event
+        if self.name == "xdotool":
+            if kind == "motion":
+                args = ["mousemove", "--", str(first), str(second)]
+            elif kind == "button":
+                args = ["mousedown" if second else "mouseup", str(first)]
+            else:
+                sym = self.xlib.XKeycodeToKeysym(self.dpy, first, 0)
+                name = self.xlib.XKeysymToString(sym)
+                if not name:
+                    raise RuntimeError("keycode has no xdotool keysym")
+                args = ["keydown" if second else "keyup", name.decode("ascii")]
+            self._command(args, cleanup)
+        elif kind == "motion":
+            _xtest_or_raise(self.xtst.XTestFakeMotionEvent, "XTestFakeMotionEvent",
+                            self.dpy, -1, first, second, 0)
+        else:
+            function = self.xtst.XTestFakeKeyEvent if kind == "key" else self.xtst.XTestFakeButtonEvent
+            _xtest_or_raise(function, "XTestFakeKeyEvent" if kind == "key" else "XTestFakeButtonEvent",
+                            self.dpy, first, second, 0)
 
 
 def _configure_pointer_x11(xlib, xtst):
@@ -599,6 +815,12 @@ def _configure_pointer_x11(xlib, xtst):
     ]
     xlib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
     xlib.XSync.restype = ctypes.c_int
+    xlib.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+    xlib.XSetErrorHandler.restype = ctypes.c_void_p
+    xlib.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XWindowAttributes)]
+    xlib.XTranslateCoordinates.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+                                          ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+                                          ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong)]
     xtst.XTestFakeMotionEvent.argtypes = [
         ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong,
     ]
@@ -619,74 +841,236 @@ def _sync_or_raise(xlib, dpy, phase):
         raise RuntimeError("XSync failed during %s" % phase)
 
 
+class PointerPreconditionError(RuntimeError):
+    pass
+
+
+class PointerTargetMismatch(PointerPreconditionError):
+    pass
+
+
+def _point_window_chain(xlib, dpy, target, point):
+    """Hit-test a root coordinate without moving the pointer or changing focus."""
+    attrs = _XWindowAttributes()
+    if not xlib.XGetWindowAttributes(dpy, target, ctypes.byref(attrs)) or attrs.map_state != 2:
+        raise PointerPreconditionError("target is no longer viewable")
+    current, chain = attrs.root, []
+    for _ in range(64):
+        if current in chain:
+            raise PointerPreconditionError("cyclic window hit chain")
+        chain.append(current)
+        x, y, child = ctypes.c_int(), ctypes.c_int(), ctypes.c_ulong()
+        if not xlib.XTranslateCoordinates(dpy, attrs.root, current, point['x'], point['y'],
+                                          ctypes.byref(x), ctypes.byref(y), ctypes.byref(child)):
+            raise PointerPreconditionError("cannot inspect input coordinate")
+        if not child.value:
+            return chain
+        current = child.value
+    raise PointerPreconditionError("window hit chain exceeds inspection limit")
+
+
+def _related_pointer_popup(display, prepared, chain):
+    pid = prepared.get('input_options', {}).get('expected_pid')
+    if not pid:
+        return None
+    windows = input_targets(pid, display)
+    source = _input_child_candidate(windows, prepared['window_id'])
+    if not source or _input_fingerprint(source) != prepared['fingerprint']:
+        return None
+    for xid in reversed(chain):
+        popup = _input_child_candidate(windows, hex(xid))
+        if not popup or not popup.get('mapped'):
+            continue
+        if popup['window_id'] == prepared['window_id'] and popup.get('popup_menu'):
+            return popup
+        if (popup.get('popup_menu') and popup.get('client_leader') and
+                popup['client_leader'] in (source.get('client_leader'), prepared['window_id'])):
+            return popup
+        current = popup
+        visited = set()
+        while current and current['window_id'] not in visited:
+            visited.add(current['window_id'])
+            parent = current.get('transient_for')
+            if parent == prepared['window_id']:
+                return popup
+            current = _input_child_candidate(windows, parent)
+    return None
+
+
+def _pointer_geometry_guard(xlib, dpy, target, geometry, hit_test=False, related=None):
+    """Use fast Xlib checks between events, keeping double-click timing usable."""
+    attrs = _XWindowAttributes()
+    if not xlib.XGetWindowAttributes(dpy, target, ctypes.byref(attrs)) or attrs.map_state != 2:
+        raise PointerPreconditionError("target is no longer viewable")
+    x, y, child = ctypes.c_int(), ctypes.c_int(), ctypes.c_ulong()
+    if not xlib.XTranslateCoordinates(dpy, target, attrs.root, 0, 0,
+                                      ctypes.byref(x), ctypes.byref(y), ctypes.byref(child)):
+        raise PointerPreconditionError("cannot refresh target position")
+    if geometry != {"x": x.value, "y": y.value, "w": attrs.width, "h": attrs.height}:
+        raise PointerPreconditionError("target geometry changed during input")
+    if hit_test:
+        current = attrs.root
+        chain = []
+        for _ in range(64):
+            chain.append(current)
+            if current == target:
+                return
+            root, child, mask = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_uint()
+            coords = [ctypes.c_int() for _ in range(4)]
+            if not xlib.XQueryPointer(dpy, current, ctypes.byref(root), ctypes.byref(child),
+                                      ctypes.byref(coords[0]), ctypes.byref(coords[1]),
+                                      ctypes.byref(coords[2]), ctypes.byref(coords[3]), ctypes.byref(mask)):
+                break
+            if not child.value or child.value == current:
+                break
+            current = child.value
+        if related is not None and related(chain):
+            return
+        raise PointerTargetMismatch("pointer is over another window without a verified popup relationship; button was not pressed")
+
+
 def send_window_input(display, prepared, timing=None, refresh_preflight=None,
-                      sleeper=None):
-    """Emit a preflighted XTest pointer sequence, releasing a held drag button."""
+                      sleeper=None, evidence=None):
+    """Dispatch once, guard identity, and release every injected held input."""
     timing = timing or _validate_window_input_timing()
     sleeper = sleeper or time.sleep
-    xlib_path = ctypes.util.find_library("X11")
-    xtst_path = ctypes.util.find_library("Xtst")
-    if not xlib_path or not xtst_path:
-        return {"error": "libX11 or libXtst not found"}
-    xlib = ctypes.cdll.LoadLibrary(xlib_path)
-    xtst = ctypes.cdll.LoadLibrary(xtst_path)
-    _configure_pointer_x11(xlib, xtst)
-    dpy = xlib.XOpenDisplay(None)
-    if not dpy:
-        return {"error": "cannot open display %s" % display}
-
-    pressed = False
-    released = False
+    result = dict(prepared, sent=False, events_sent=0, retry_safe=False,
+                  completion="not-sent", verified=False)
+    dpy, held, backend = None, [], None
+    activation_attempted = False
+    button_attempted = False
     try:
-        target_id = int(prepared["window_id"], 16) \
-            if prepared["window_id"].startswith("0x") \
-            else int(prepared["window_id"])
-        xlib.XRaiseWindow(dpy, target_id)
-        xlib.XSetInputFocus(dpy, target_id, 1, 0)  # RevertToParent
-        _sync_or_raise(xlib, dpy, "focus")
+        xlib = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
+        xtst = ctypes.cdll.LoadLibrary(ctypes.util.find_library("Xtst") or "libXtst.so.6")
+        _configure_pointer_x11(xlib, xtst)
+        _configure_keyboard_x11(xlib, xtst)
+        dpy = xlib.XOpenDisplay(display.encode("ascii"))
+        if not dpy:
+            raise RuntimeError("cannot open display %s" % display)
+        options = prepared.get("input_options", {})
+        backend = _InputBackend(options.get("backend", "xtest"), display, xlib, xtst, dpy)
+        target_id = int(prepared["window_id"], 0)
+        _keyboard_idle(xlib, dpy, target_id)
+        modifiers = options.get("modifiers", "")
+        codes = _keyboard_codes(xlib, dpy, keyboard_chords("key", key=modifiers + "+a"))[0][:-1] if modifiers else []
+        # Resolve a menu before raising its parent: changing focus can dismiss
+        # a popup or disturb its grab. Keep the caller's coordinate space.
+        delivery = [None]
+        if options.get('expected_pid'):
+            chain = _point_window_chain(xlib, dpy, target_id, prepared['root'])
+            delivery[0] = _related_pointer_popup(display, prepared, chain)
+            backend.check()
+        if delivery[0] is None:
+            result["sent"], result["completion"] = True, "unknown"
+            if evidence is not None: evidence.attempt()
+            xlib.XRaiseWindow(dpy, target_id)
+            xlib.XSetInputFocus(dpy, target_id, 1, 0)
+            _sync_or_raise(xlib, dpy, "focus")
+            result['focus_policy'] = 'activate-target'
+        else:
+            result['focus_policy'] = 'preserve-popup'
+            result['delivery_window_id'] = delivery[0]['window_id']
+            result['routing'] = 'owned-popup'
+        if timing["settle_ms"]:
+            sleeper(float(timing["settle_ms"]) / 1000.0)
         if refresh_preflight is not None:
             refreshed = refresh_preflight()
             if refreshed["fingerprint"] != prepared["fingerprint"]:
-                raise RuntimeError("target window fingerprint changed after focus")
+                raise PointerPreconditionError("target window fingerprint changed after focus")
             prepared = refreshed
-        if timing["settle_ms"]:
-            sleeper(float(timing["settle_ms"]) / 1000.0)
-        for step in build_window_input_schedule(prepared, timing):
+        result.update(prepared)
+        def related(chain):
+            if activation_attempted:
+                return False
+            popup = _related_pointer_popup(display, prepared, chain)
+            if not popup:
+                return False
+            # Recheck the live hit chain against the newly verified popup geometry.
+            _pointer_geometry_guard(xlib, dpy, int(popup['window_id'], 0), popup['geometry'], hit_test=True)
+            delivery[0] = popup
+            result['delivery_window_id'] = popup['window_id']
+            result['routing'] = 'owned-popup'
+            return True
+        pointer_schedule = build_window_input_schedule(prepared, timing)
+        # Check the actual hit before any modifier is injected. A rejected click
+        # then has a definite motion-only outcome, rather than a partial chord.
+        schedule = pointer_schedule[:1]
+        schedule += [("event", ("key", code, True)) for code in codes]
+        schedule += pointer_schedule[1:]
+        schedule += [("event", ("key", code, False)) for code in reversed(codes)]
+        for step in schedule:
             if step[0] == "sleep":
                 sleeper(float(step[1]) / 1000.0)
                 continue
             event = step[1]
-            if event[0] == "motion":
-                _xtest_or_raise(
-                    xtst.XTestFakeMotionEvent, "XTestFakeMotionEvent",
-                    dpy, -1, event[1], event[2], 0,
-                )
-            else:
-                if event[2]:
-                    # Mark before the call: an exception may follow an accepted
-                    # X request, so finally must still attempt the release.
-                    pressed = True
-                _xtest_or_raise(
-                    xtst.XTestFakeButtonEvent, "XTestFakeButtonEvent",
-                    dpy, event[1], event[2], 0,
-                )
-                if not event[2]:
-                    released = True
-        _sync_or_raise(xlib, dpy, "input")
+            is_release = event[0] in ("key", "button") and not event[2]
+            if not is_release:
+                # Pointer dispatch does not require keyboard focus. Menus often
+                # keep it on their parent; injected modifiers still require it.
+                if codes:
+                    try:
+                        _keyboard_focus(xlib, dpy, target_id)
+                    except KeyboardFocusError:
+                        if delivery[0] is None:
+                            raise
+                        _keyboard_focus(xlib, dpy, int(delivery[0]['window_id'], 0))
+                hit_test = event[0] in ('key', 'button') and event[2]
+                _pointer_geometry_guard(xlib, dpy, target_id, prepared['geometry'],
+                                         hit_test=hit_test and delivery[0] is None, related=related)
+                if delivery[0] is not None:
+                    # A resolved popup may not disappear and fall through to its
+                    # parent. Never reinterpret the second half of an input.
+                    popup = delivery[0]
+                    _pointer_geometry_guard(xlib, dpy, int(popup['window_id'], 0),
+                                             popup['geometry'], hit_test=hit_test)
+                backend.check()
+            result["sent"], result["completion"] = True, "unknown"
+            if evidence is not None: evidence.attempt()
+            if event[0] in ("key", "button") and event[2]:
+                activation_attempted = True
+                button_attempted = button_attempted or event[0] == 'button'
+                held.append((event[0], event[1]))
+            backend.event(event)
+            result["events_sent"] += 1
+            if evidence is not None: evidence.event_done()
+            if event[0] in ("key", "button") and not event[2]:
+                held.remove((event[0], event[1]))
+            _sync_or_raise(xlib, dpy, "input")
+            backend.check()
+        result["completion"] = "events-sent"
+        result['action_completion'] = 'events-sent'
+        result.setdefault('delivery_window_id', prepared['window_id'])
+        result["timing"] = dict(timing)
+        result["sync"] = {"after_focus": result['focus_policy'] == 'activate-target', "after_input": True}
     except Exception as exc:
-        return {"error": "XTest input failed: %s" % str(exc)}
-    finally:
-        if pressed and not released:
+        result["error"] = "input failed: %s" % str(exc)
+        if isinstance(exc, (PointerPreconditionError, KeyboardFocusError)) and not activation_attempted:
             try:
-                xtst.XTestFakeButtonEvent(dpy, prepared["button"], False, 0)
-                xlib.XFlush(dpy)
-            except Exception:
-                pass
-        xlib.XCloseDisplay(dpy)
-    result = dict(prepared)
-    result["sent"] = True
-    result["timing"] = dict(timing)
-    result["sync"] = {"after_focus": True, "after_input": True}
+                # Do not turn an X11/transport error into a definite rejection.
+                if not result['sent']:
+                    result['action_completion'] = 'not-sent'
+                elif result['events_sent'] > 0:
+                    if backend is not None: backend.check()
+                    result.update(completion='events-sent', action_completion='not-sent',
+                                  pointer_moved=True,
+                                  delivery='pointer moved; button action was not sent')
+            except Exception as check_error:
+                result['completion'] = 'unknown'
+                result['verification_error'] = str(check_error)
+    finally:
+        if dpy:
+            for kind, code in reversed(held):
+                try:
+                    backend.event((kind, code, False), cleanup=True)
+                    result['events_sent'] += 1
+                    if evidence is not None: evidence.event_done()
+                except Exception as exc:
+                    result.setdefault("cleanup_errors", []).append(str(exc))
+            xlib.XSync(dpy, False)
+            if backend is not None:
+                backend.close()
+            xlib.XCloseDisplay(dpy)
+    result['button_press_attempted'] = button_attempted
     return result
 
 
@@ -695,7 +1079,7 @@ def _evaluate_window_input_postcondition(postcondition, before, after,
     if postcondition not in WINDOW_INPUT_POSTCONDITIONS:
         raise ValueError("unsupported postcondition: %s" % postcondition)
     if postcondition == "none":
-        return {"requested": postcondition, "passed": True}
+        return {"requested": postcondition, "passed": None}
     if postcondition == "still-mapped":
         passed = bool(after.get("found") and after.get("mapped"))
     elif postcondition == "unmapped":
@@ -715,16 +1099,312 @@ def _evaluate_window_input_postcondition(postcondition, before, after,
     return result
 
 
+def validate_window_input_request(value):
+    """Validate the action grammar without discovering, focusing or sending input."""
+    strings = set(('window_id', 'expect_title', 'action', 'backend', 'expected_parent',
+                   'modifiers', 'text', 'key', 'postcondition', 'post_expect_title','observe_window_id','observe_title'))
+    integers = set(('x', 'y', 'to_x', 'to_y', 'button', 'scroll_steps',
+                    'click_interval_ms', 'post_timeout_ms', 'settle_ms', 'hold_ms',
+                    'drag_duration_ms', 'drag_steps', 'expected_pid'))
+    if not isinstance(value, dict) or set(value) - strings - integers - set(('expected_geometry', 'expected_fingerprint')):
+        raise ValueError('unknown input request fields')
+    if any(not isinstance(value[k], string_types) for k in strings & set(value)):
+        raise ValueError('input text fields must be strings')
+    if any(isinstance(value[k], bool) or not isinstance(value[k], integer_types)
+           for k in integers & set(value)):
+        raise ValueError('input numeric fields must be integers')
+    if not value.get('expect_title') or len(value['expect_title']) > 512:
+        raise ValueError('input requires a bounded expect_title')
+    _normalize_xid(value.get('window_id', ''))
+    action = value.get('action')
+    if action not in ('move', 'click', 'double-click', 'scroll', 'drag', 'text', 'key'):
+        raise ValueError('invalid input action')
+    keyboard_chords(action, value.get('text'), value.get('key'))
+    options = validate_input_options(dict((k, value[k]) for k in
+        ('backend', 'expected_pid', 'expected_parent', 'modifiers', 'scroll_steps',
+         'click_interval_ms', 'post_timeout_ms', 'expected_geometry', 'expected_fingerprint','observe_window_id','observe_title') if k in value))
+    if options['observe_window_id'] is not None and value.get('postcondition','none')=='none':
+        raise ValueError('Separate observation requires an explicit postcondition')
+    if action in ('text', 'key') and options['modifiers']:
+        raise ValueError('use key chords for keyboard modifiers')
+    if action in ('text', 'key') and any(k in value for k in ('x','y','to_x','to_y')):
+        raise ValueError('keyboard actions cannot include pointer coordinates')
+    if action!='drag' and any(k in value for k in ('to_x','to_y')):
+        raise ValueError('destination coordinates require drag')
+    if action not in ('text', 'key') and not all(k in value for k in ('x', 'y')):
+        raise ValueError('pointer action requires x and y')
+    if action == 'drag' and not all(k in value for k in ('to_x', 'to_y')):
+        raise ValueError('drag requires to_x and to_y')
+    for k in ('x', 'y', 'to_x', 'to_y'):
+        if k in value and not 0 <= value[k] <= 65535:
+            raise ValueError('%s must be from 0 to 65535' % k)
+    if value.get('button', 1) not in (1, 2, 3):
+        raise ValueError('button must be 1, 2 or 3')
+    timing = _validate_window_input_timing(**dict((k, value[k]) for k in
+        ('settle_ms', 'hold_ms', 'drag_duration_ms', 'drag_steps') if k in value))
+    post = value.get('postcondition', 'none')
+    if post not in WINDOW_INPUT_POSTCONDITIONS:
+        raise ValueError('unsupported postcondition')
+    if post == 'title-contains' and not value.get('post_expect_title'):
+        raise ValueError('title-contains requires post_expect_title')
+    if value.get('post_expect_title') and post!='title-contains':
+        raise ValueError('post_expect_title requires title-contains')
+    result = dict(value)
+    result.update(options)
+    result.update(timing)
+    result.update(button=value.get('button', 1), postcondition=post)
+    return result
+
+
+def input_parameters_sha256(value):
+    normalized = validate_window_input_request(value)
+    return hashlib.sha256(json.dumps(normalized, sort_keys=True, separators=(',', ':'),
+                                    ensure_ascii=True).encode('utf-8')).hexdigest()
+
+
+class _InputEvidence(object):
+    """Keep dispatch uncertainty monotonic, including exceptions during cleanup."""
+    def __init__(self, recorder=None):
+        self.stage = 'preflight'
+        self.sent = False
+        self.events_sent = 0
+        self.recorder = recorder
+
+    def record(self):
+        if self.recorder is not None: self.recorder(self)
+
+    def phase(self, stage):
+        self.stage = stage
+        self.record()
+
+    def attempt(self):
+        self.stage, self.sent = 'dispatch-attempted', True
+        self.record()
+
+    def event_done(self):
+        self.events_sent += 1
+        self.record()
+
+
+def _input_sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+
+@contextlib.contextmanager
+def _input_fence(run_dir):
+    """Cooperating helpers and closure share this stable inode; never unlink it."""
+    import fcntl
+    import stat
+    global _ACTIVE_INPUT_FENCE_FD
+    previous = _ACTIVE_INPUT_FENCE_FD
+    fd = os.open(os.path.join(run_dir, '.x11-input.lock'),
+                 os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise RuntimeError('input fence is not private and owned')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _input_sync_directory(run_dir)
+        _ACTIVE_INPUT_FENCE_FD = fd
+        yield
+    finally:
+        _ACTIVE_INPUT_FENCE_FD = previous
+        # Do not LOCK_UN: an input child may still own this open file description.
+        os.close(fd)
+
+
+def _input_seal(value):
+    # This detects inconsistent copies, not a malicious same-UID writer.
+    value = dict(value)
+    value.pop('result_sha256', None)
+    value['result_sha256'] = hashlib.sha256(json.dumps(value, sort_keys=True,
+        separators=(',', ':'), ensure_ascii=True).encode('utf-8')).hexdigest()
+    return value
+
+
+def _input_atomic(path, value):
+    import tempfile
+    fd, temporary = tempfile.mkstemp(prefix='.input-', dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(_input_seal(value), stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        getattr(os, 'replace', os.rename)(temporary, path)
+        _input_sync_directory(os.path.dirname(path))
+    finally:
+        if os.path.exists(temporary): os.unlink(temporary)
+
+
+class _InputAuditUncertain(Exception):
+    pass
+
+
+def audited_window_input(payload):
+    """Persist a single managed operation before dispatch; never reuse its ID."""
+    context = payload['context']
+    if context.get('input_fence') != 'flock-v1':
+        raise ValueError('input requires the shared dispatch fence protocol')
+    with _input_fence(context['run_dir']):
+        return _audited_window_input_locked(payload)
+
+
+def _audited_window_input_locked(payload):
+    context = payload['context']
+    request = payload['request']
+    if not re.match(r'^[a-z][a-z0-9_-]{0,47}$', context.get('session_id','')):
+        raise ValueError('invalid managed session ID')
+    operation = context['operation_id']
+    if not re.match(r'^[0-9a-f]{32}$', operation):
+        raise ValueError('invalid operation ID')
+    actual_hash = hashlib.sha256(open(__file__, 'rb').read()).hexdigest()
+    if actual_hash != context['helper_sha256']:
+        raise ValueError('running helper hash differs from admission')
+    if input_parameters_sha256(request) != context['parameters_sha256']:
+        raise ValueError('input parameter hash differs from admission')
+    if type(payload['dry_run']) is not bool or payload['dry_run']!=context['dry_run']:
+        raise ValueError('dry-run mode differs from admission')
+    with open(os.path.expanduser('~/.virtuoso-sessions/') + context['session_id'] + '.json') as stream:
+        state = json.load(stream)
+    if (state.get('owner')!=context['owner'] or state.get('config_digest')!=context['config_digest'] or
+            (state.get('pending') or {}).get('input')!=context or
+            state['binding']['daemon_epoch']!=context['daemon_epoch'] or
+            state['process']!=context['process']):
+        raise ValueError('managed input admission no longer matches')
+    process = context['process']
+    pid = context['pid']
+    if request.get('expected_pid') != pid or process['pid'] != pid:
+        raise ValueError('input PID differs from admission')
+    base = '/proc/%d' % pid
+    raw = open(base + '/stat').read()
+    ticks = raw[raw.rfind(')') + 2:].split()[19]
+    boot = open('/proc/sys/kernel/random/boot_id').read().strip()
+    env = _read_process_x11_env(pid)
+    if (ticks != process['start_ticks'] or boot != process['boot_id'] or
+            os.stat(base).st_uid != process['uid'] or
+            os.readlink(base + '/cwd') != context['run_dir'] or
+            env['DISPLAY'] != context['display']):
+        raise ValueError('input process identity changed')
+    _apply_x11_env(env)
+    directory = os.path.join(context['run_dir'], '.x11-input-results')
+    if not os.path.exists(directory):
+        os.mkdir(directory, 0o700)
+        _input_sync_directory(context['run_dir'])
+    if (os.path.islink(directory) or os.stat(directory).st_uid != os.getuid() or
+            os.stat(directory).st_mode & 0o077):
+        raise ValueError('input ledger is not private and owned')
+    path = os.path.join(directory, operation + '.json')
+    # An exclusive reservation prevents a second dispatch even after a lost receipt.
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError as exc:
+        import errno
+        if exc.errno == errno.EEXIST:
+            raise _InputAuditUncertain('operation already reserved; never replay it')
+        raise
+    with os.fdopen(fd, 'w') as stream:
+        json.dump(_input_seal(dict(context=context, stage='reserved', completion='unknown',
+                       sent=None, events_sent=None, retry_safe=False,helper_pid=os.getpid())), stream)
+        stream.flush(); os.fsync(stream.fileno())
+    _input_sync_directory(directory)
+    result = None
+    try:
+        def record(evidence):
+            _input_atomic(path, dict(context=context, stage=evidence.stage, completion='unknown',
+                sent=evidence.sent, events_sent=evidence.events_sent, retry_safe=False,
+                helper_sha256=actual_hash, operation_id=operation,
+                parameters_sha256=context['parameters_sha256'], helper_pid=os.getpid()))
+        evidence = _InputEvidence(record)
+        options = dict((k, request[k]) for k in ('backend', 'expected_pid', 'expected_parent',
+            'modifiers', 'scroll_steps', 'click_interval_ms', 'post_timeout_ms',
+            'expected_geometry', 'expected_fingerprint','observe_window_id','observe_title') if k in request)
+        arguments = dict((k, v) for k, v in request.items() if k not in options)
+        result = window_input(context['display'], dry_run=payload['dry_run'],
+                              input_options=options, evidence=evidence, **arguments)
+        result.update(context=context, helper_sha256=actual_hash,
+                      operation_id=operation, parameters_sha256=context['parameters_sha256'],
+                      recorded_at=time.time())
+        result['receipt_protocol'] = 'audited-input-v2'
+        result['business_status'] = ('unknown' if result['completion']=='unknown' else
+                                     'rejected' if result.get('error') and result['completion']=='not-sent' else
+                                     'failed' if result.get('error') else 'ok')
+        result = _input_seal(result)
+        _input_atomic(path, result)
+    except Exception as exc:
+        # A final-write failure must leave the durable reserved/unknown receipt.
+        raise _InputAuditUncertain(str(exc))
+    return result
+
+
 def window_input(display, window_id, expect_title, action, x=None, y=None, button=1,
                  to_x=None, to_y=None, dry_run=False, settle_ms=50,
                  hold_ms=0, drag_duration_ms=0, drag_steps=1,
-                 postcondition="none", post_expect_title=None, text=None, key=None):
+                 postcondition='none', post_expect_title=None, text=None, key=None,
+                 input_options=None, evidence=None):
+    evidence = evidence or _InputEvidence()
+    try:
+        request = dict(window_id=window_id, expect_title=expect_title, action=action,
+                       x=x, y=y, button=button, to_x=to_x, to_y=to_y,
+                       settle_ms=settle_ms, hold_ms=hold_ms,
+                       drag_duration_ms=drag_duration_ms, drag_steps=drag_steps,
+                       postcondition=postcondition, post_expect_title=post_expect_title,
+                       text=text, key=key)
+        request.update(input_options or {})
+        validate_window_input_request(dict((k, v) for k, v in request.items() if v is not None))
+        result = _window_input_core(display, window_id, expect_title, action, x, y,
+                    button, to_x, to_y, dry_run, settle_ms, hold_ms, drag_duration_ms,
+                    drag_steps, postcondition, post_expect_title, text, key,
+                    input_options, evidence)
+    except Exception as exc:
+        result = dict(error=str(exc), completion='unknown' if evidence.sent else 'not-sent')
+    result.setdefault('sent', evidence.sent)
+    result.setdefault('events_sent', evidence.events_sent)
+    result.update(stage=evidence.stage, retry_safe=False)
+    result.setdefault('verified', False)
+    return result
+
+
+def _window_input_core(display, window_id, expect_title, action, x=None, y=None, button=1,
+                 to_x=None, to_y=None, dry_run=False, settle_ms=50,
+                 hold_ms=0, drag_duration_ms=0, drag_steps=1,
+                 postcondition="none", post_expect_title=None, text=None, key=None,
+                  input_options=None, evidence=None):
     """Discover, refresh, bounds-check, then send one explicit pointer action."""
-    windows = discover_windows(display)
-    info = _read_window_info(window_id)
-    prepared = preflight_window_input(
-        windows, window_id, expect_title, action, x, y, button, to_x, to_y, info, text, key,
-    )
+    options = validate_input_options(input_options)
+    window_id = _normalize_xid(window_id)
+    if action in ("text", "key") and options["modifiers"]:
+        raise ValueError("use key chords for keyboard modifiers")
+
+    observation_before = [None]
+
+    def check_observation(windows):
+        if options['observe_window_id'] is None: return
+        target=_input_child_candidate(windows,options['observe_window_id'])
+        if not target or not target.get('mapped') or target.get('title')!=options['observe_title']:
+            raise ValueError('Observed window must be mapped, process-owned and match the exact title')
+        current=dict(found=True,mapped=True,fingerprint=_input_fingerprint(target),geometry=target['geometry'])
+        if observation_before[0] is not None and observation_before[0]!=current:
+            raise ValueError('Observed window changed before input')
+        observation_before[0]=current
+
+    def refresh_preflight():
+        windows = input_targets(options["expected_pid"], display) if options["expected_pid"] else discover_windows(display)
+        check_observation(windows)
+        info = (_input_child_candidate(windows, window_id) or {}) if options["expected_pid"] else _read_window_info(window_id)
+        value = preflight_window_input(
+            windows, window_id, expect_title, action, x, y, button, to_x, to_y, info, text, key)
+        if options["expected_parent"] and value["fingerprint"]["transient_for"] != options["expected_parent"]:
+            raise ValueError("target transient parent does not match")
+        for field in ("geometry", "fingerprint"):
+            expected = options["expected_" + field]
+            if expected is not None and value[field] != expected:
+                raise ValueError("target %s differs from captured state" % field)
+        value["input_options"] = options
+        return value
+
+    prepared = refresh_preflight()
     timing = _validate_window_input_timing(
         settle_ms, hold_ms, drag_duration_ms, drag_steps,
     )
@@ -733,49 +1413,71 @@ def window_input(display, window_id, expect_title, action, x=None, y=None, butto
     if postcondition == "title-contains" and not post_expect_title:
         raise ValueError("title-contains requires --post-expect-title")
     state_before = _prepared_window_input_state(prepared)
+    if observation_before[0] is not None: state_before=observation_before[0]
+    if evidence is not None:
+        evidence.phase('prepared')
     if dry_run and action not in ("text", "key"):
         result = dict(prepared)
         result.update({
             "sent": False,
             "dry_run": True,
             "timing": timing,
-            "planned_events": build_window_input_events(prepared),
+            "planned_events": [step[1] for step in build_window_input_schedule(prepared, timing) if step[0] == "event"],
+            "retry_safe": False, "completion": "not-sent", "verified": False,
             "state_before": state_before,
             "state_after": None,
             "postcondition": {"requested": postcondition, "passed": None},
         })
         return result
 
-    def refresh_preflight():
-        current_windows = discover_windows(display)
-        current_info = _read_window_info(window_id)
-        return preflight_window_input(
-            current_windows, window_id, expect_title, action, x, y, button,
-            to_x, to_y, current_info, text, key,
-        )
-
     if action in ("text", "key"):
-        result = send_keyboard_input(display, prepared, timing, refresh_preflight, dry_run)
+        if evidence is not None:
+            evidence.phase('dispatch-started')
+        result = send_keyboard_input(display, prepared, timing, refresh_preflight, dry_run, evidence=evidence)
         if dry_run:
             result["state_before"] = state_before
             return result
     else:
+        if evidence is not None:
+            evidence.phase('dispatch-started')
         result = send_window_input(
-            display, prepared, timing=timing, refresh_preflight=refresh_preflight,
+            display, prepared, timing=timing, refresh_preflight=refresh_preflight, evidence=evidence,
         )
-    state_after = _capture_window_input_state(display, window_id)
     result["state_before"] = state_before
-    result["state_after"] = state_after
-    if "error" not in result:
-        post = _evaluate_window_input_postcondition(
-            postcondition, state_before, state_after, post_expect_title,
-        )
-        result["postcondition"] = post
-        if not post["passed"]:
-            result["verified"] = False
-            result["error"] = "window-input postcondition failed"
-        else:
-            result["verified"] = True
+    result["verified"] = False
+    if "error" in result:
+        return result
+    if postcondition == "none":
+        result.update(state_after=None, postcondition={"requested": "none", "passed": None})
+        return result
+    try:
+        deadline = _input_clock() + options["post_timeout_ms"] / 1000.0
+        while True:
+            try:
+                if options["expected_pid"]:
+                    state_after = _capture_window_input_state(display, options['observe_window_id'] or window_id, options["expected_pid"])
+                else:
+                    state_after = _capture_window_input_state(display, window_id)
+            except _InspectionFailure as exc:
+                # WM frames can disappear between enumeration and attributes.
+                # Retry only the observation, never the already-sent input.
+                result.setdefault("postcondition_observation_errors", []).append(str(exc))
+                if _input_clock() >= deadline:
+                    raise
+                time.sleep(min(0.1, max(0, deadline - _input_clock())))
+                continue
+            post = _evaluate_window_input_postcondition(
+                postcondition, state_before, state_after, post_expect_title)
+            result["state_after"], result["postcondition"] = state_after, post
+            if post["passed"] is not False or _input_clock() >= deadline:
+                break
+            time.sleep(min(0.1, max(0, deadline - _input_clock())))
+        result["verified"] = post["passed"] is True
+        if post["passed"] is False:
+            result["error"] = "window-input postcondition failed (input is not replayable)"
+    except Exception as exc:
+        result["error"] = "postcondition inspection failed: %s" % exc
+
     return result
 
 
@@ -902,14 +1604,20 @@ def _decode_text(value):
     return value
 
 
-def _bounded_check_output(command, env=None, timeout=_INSPECTION_TIMEOUT_SECONDS):
+def _bounded_check_output(command, env=None, timeout=_INSPECTION_TIMEOUT_SECONDS, input_fence_fd=None):
     """Run one inspection probe with a Python 2 compatible wall-clock bound."""
+    inherited = {}
+    if input_fence_fd is not None:
+        if sys.version_info[0] < 3:
+            raise _InspectionFailure('audited xdotool requires Python 3 descriptor inheritance')
+        inherited['pass_fds'] = (input_fence_fd,)
     try:
         process = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
+            **inherited
         )
     except OSError as exc:
         raise _InspectionFailure("cannot run %s: %s" % (command[0], str(exc)))
@@ -1371,6 +2079,7 @@ def _inspect_window_inventory(
         order.append(window_id)
         try:
             prop_output = probe(["xprop", "-id", window_id] + properties, env)
+            record['popup_menu'] = bool(re.search(r'_NET_WM_WINDOW_TYPE_(?:POPUP_MENU|DROPDOWN_MENU|MENU)\b', prop_output))
             metadata = _parse_xprop_inspection(prop_output)
             for key in (
                 "pid", "transient_for", "client_leader", "client_machine", "modal"
@@ -1559,10 +2268,17 @@ def _resolve_window_owner(window_id, records, selected_pid, local_hostnames):
         for field in ("transient_for", "client_leader"):
             related_id = record.get(field)
             if related_id:
+                # A group leader may name itself. This is an endpoint, not a
+                # cross-window ownership cycle; all other relations still apply.
+                if field == "client_leader" and related_id == current_id:
+                    continue
                 owner, reason = resolve(related_id, next_trail, depth + 1)
                 relation_results.append((owner, reason))
 
         known = set(owner for owner, _reason in relation_results if owner is not None)
+        unresolved = [reason for owner, reason in relation_results if owner is None and reason is not None]
+        if unresolved:
+            return None, unresolved[0]
         if direct_pid is not None:
             known.add(int(direct_pid))
             if len(known) > 1:
@@ -1570,13 +2286,19 @@ def _resolve_window_owner(window_id, records, selected_pid, local_hostnames):
             return int(direct_pid), None
         if len(known) > 1:
             return None, "contradictory ownership metadata for %s" % current_id
-        unresolved = [reason for owner, reason in relation_results if owner is None]
+        unresolved = [reason for owner, reason in relation_results if owner is None and reason is not None]
         if unresolved:
             return None, unresolved[0]
         if known:
             return list(known)[0], None
         if record.get("metadata_error"):
             return None, record["metadata_error"]
+        if (record.get("metadata_only") and not record.get("mapped")
+                and record.get("client_leader") == current_id
+                and not record.get("transient_for")):
+            # Qt uses a hidden PID-less group sentinel. It supplies no owner;
+            # callers still need an independent exact PID on another record.
+            return None, None
         return None, "window %s has no PID or ownership relation" % current_id
 
     return resolve(window_id, (), 0)
@@ -2282,7 +3004,7 @@ def dismiss_window(display, win_id_str, title="", x=0, y=0, w=0, h=0, action=Non
             kc_n = xlib.XKeysymToKeycode(dpy, keysym_n)
             xtst.XTestFakeKeyEvent(dpy, kc_n, True, 0)
             xtst.XTestFakeKeyEvent(dpy, kc_n, False, 0)
-            xlib.XFlush(dpy)
+            xlib.XSync(dpy, False)
             xlib.XCloseDisplay(dpy)
             return {
                 "dismissed": win_id_str,
@@ -2320,6 +3042,8 @@ def main():
     setup_path = None
     action = "enter"
     input_target = None
+    input_options = {}
+    targets_only = False
     expect_title = None
     input_x = None
     input_text = None
@@ -2373,6 +3097,16 @@ def main():
             except ValueError:
                 inspect_timeout = 0
             i += 1
+        elif args[i] == "--input-targets":
+            targets_only = True
+        elif args[i] == "--input-options-base64":
+            import base64
+            try:
+                input_options = validate_input_options(json.loads(base64.b64decode(args[i + 1]).decode("utf-8")))
+            except Exception as exc:
+                print(json.dumps({"error": "invalid input options: %s" % exc}))
+                sys.exit(2)
+            i += 1
         elif args[i] == "--list-windows":
             list_windows = True
         elif args[i] == "--top-level":
@@ -2422,6 +3156,18 @@ def main():
                 input_text = args[i + 1]
             else:
                 input_key = args[i + 1]
+            i += 1
+        elif args[i] in ("--expect-title-base64", "--post-expect-title-base64"):
+            import base64
+            try:
+                decoded_title = base64.b64decode(args[i + 1]).decode("utf-8")
+            except Exception:
+                print(json.dumps({"error": "invalid base64 title payload", "sent": False, "completion": "not-sent"}))
+                sys.exit(2)
+            if args[i] == "--expect-title-base64":
+                expect_title = decoded_title
+            else:
+                post_expect_title = decoded_title
             i += 1
         elif args[i] == "--expect-title":
             if i + 1 >= len(args):
@@ -2481,6 +3227,25 @@ def main():
             display = args[i]
         i += 1
 
+    if targets_only:
+        try:
+            windows = input_targets(int(inspect_pid), display)
+            print(json.dumps({"windows": windows}))
+            sys.exit(0)
+        except Exception as exc:
+            print(json.dumps({"error": str(exc)}))
+            sys.exit(1)
+
+    if input_target and input_options.get("expected_pid"):
+        try:
+            process_env = _read_process_x11_env(input_options["expected_pid"])
+            if display and display != process_env["DISPLAY"]:
+                raise ValueError("DISPLAY disagrees with selected process")
+            display = _apply_x11_env(process_env)
+        except Exception as exc:
+            print(json.dumps({"error": str(exc), "sent": False, "completion": "not-sent"}))
+            sys.exit(1)
+
     if inspect_only:
         if inspect_pid is None:
             result = _inspection_result(
@@ -2511,16 +3276,18 @@ def main():
                 raise ValueError("--allow-live is required")
             if action not in ("text", "key") and (input_x is None or input_y is None):
                 raise ValueError("--window-input requires --x and --y")
-            active_display = _unique_window_env(x11_envs, input_target)
+            active_display = display if input_options.get("expected_pid") else _unique_window_env(x11_envs, input_target)
             result = window_input(
                 active_display, input_target, expect_title, action, input_x, input_y,
                 input_button, input_to_x, input_to_y, dry_run, settle_ms,
                 hold_ms, drag_duration_ms, drag_steps, postcondition,
-                post_expect_title, input_text, input_key,
+                post_expect_title, input_text, input_key, input_options,
             )
             result["display"] = active_display
-        except ValueError as exc:
-            result = {"error": str(exc), "window_id": input_target}
+        except Exception as exc:
+            # window_input catches every exception after its dispatch boundary.
+            result = {"error": str(exc), "window_id": input_target, "completion": "not-sent",
+                      "retry_safe": False, "sent": False, "events_sent": 0, "stage": "preflight"}
         print(json.dumps(result))
         sys.exit(1 if "error" in result else 0)
 
@@ -2621,5 +3388,47 @@ def main():
     sys.exit(0)
 
 
+def audited_input_response(payload):
+    """Transport success means a durable receipt, not successful UI behavior."""
+    try:
+        value = audited_window_input(payload)
+        return value, 0
+    except Exception as exc:
+        uncertain = isinstance(exc, _InputAuditUncertain)
+        value = dict(error=str(exc), completion='unknown' if uncertain else 'not-sent',
+                     sent=None if uncertain else False, events_sent=None if uncertain else 0,
+                     stage='audit-uncertain' if uncertain else 'audit-preflight',
+                     helper_sha256=hashlib.sha256(open(__file__,'rb').read()).hexdigest(),
+                     retry_safe=False, verified=False)
+        if isinstance(payload,dict) and isinstance(payload.get('context'),dict):
+            value.update(context=payload['context'],operation_id=payload['context'].get('operation_id'),
+                         parameters_sha256=payload['context'].get('parameters_sha256'))
+        if not uncertain:
+            value.update(receipt_protocol='audited-input-v2', business_status='rejected',
+                         recorded_at=time.time())
+            return _input_seal(value), 0
+        return value, 1
+
+
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == '--audited-input-base64':
+        import base64
+        payload = None
+        try:
+            payload = json.loads(base64.b64decode(sys.argv[2]).decode('utf-8'))
+            value, exit_code = audited_input_response(payload)
+        except Exception as exc:
+            exit_code = 1
+            uncertain = isinstance(exc, _InputAuditUncertain)
+            value = dict(error=str(exc), completion='unknown' if uncertain else 'not-sent',
+                         sent=None if uncertain else False,events_sent=None if uncertain else 0,
+                         stage='audit-uncertain' if uncertain else 'audit-preflight',
+                         helper_sha256=hashlib.sha256(open(__file__,'rb').read()).hexdigest(),
+                         retry_safe=False, verified=False)
+            if isinstance(payload,dict) and isinstance(payload.get('context'),dict):
+                value.update(context=payload['context'],operation_id=payload['context'].get('operation_id'),
+                             parameters_sha256=payload['context'].get('parameters_sha256'))
+        print(json.dumps(value))
+        sys.exit(exit_code)
+    else:
+        main()

@@ -34,6 +34,7 @@ def fake_keyboard(monkeypatch, *, fail_press=False, focus_error=False):
     h = _load_helper_module()
     events = []
     lib = SimpleNamespace(XOpenDisplay=lambda _: 7, XFlush=lambda _: None,
+                          XSync=lambda *a: 1, XSetErrorHandler=lambda *a: None,
                           XCloseDisplay=lambda _: events.append("close"))
     def emit(dpy, code, down, delay):
         events.append((code, bool(down)))
@@ -62,6 +63,17 @@ def test_wrong_focus_emits_no_keys(monkeypatch):
     r = h.send_keyboard_input(":1", p, {"settle_ms": 0}, lambda: p)
     assert not r["sent"] and r["completion"] == "not-sent"
     assert events == ["close"]
+
+
+def test_focus_refusal_records_actual_focus_without_sending(monkeypatch):
+    h,p,events=fake_keyboard(monkeypatch)
+    def wrong_focus(*args):
+        raise h.KeyboardFocusError(0x650,0x6c5,[0x650,0x2001ca,0x395])
+    monkeypatch.setattr(h,'_keyboard_focus',wrong_focus)
+    result=h.send_keyboard_input(':3',p,{'settle_ms':0},lambda:p)
+    assert result['focus_at_refusal']==dict(focus='0x650',target='0x6c5',ancestor_chain=['0x650','0x2001ca','0x395'])
+    assert result['completion']=='not-sent' and result['events_sent']==0
+    assert events==['close']
 
 
 def test_partial_failure_releases_all_keys_without_replay(monkeypatch):

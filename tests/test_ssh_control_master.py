@@ -160,7 +160,7 @@ def test_control_master_can_be_disabled_per_runner(monkeypatch) -> None:
     )
 
     options = runner._common_ssh_options()
-    assert not any(option.startswith("Control") for option in options)
+    assert all(option in options for option in ('ControlMaster=no','ControlPath=none','ControlPersist=no'))
 
 
 def test_port_forward_options_do_not_share_control_master(monkeypatch) -> None:
@@ -173,7 +173,7 @@ def test_port_forward_options_do_not_share_control_master(monkeypatch) -> None:
     options = runner._common_ssh_options(include_control_master=False)
     assert "ServerAliveInterval=30" in options
     assert "ServerAliveCountMax=3" in options
-    assert not any(option.startswith("Control") for option in options)
+    assert all(option in options for option in ('ControlMaster=no','ControlPath=none','ControlPersist=no'))
 
 
 @pytest.mark.parametrize(
@@ -914,6 +914,7 @@ def test_scp_download_cm_fallback_uses_remaining_timeout(
 ) -> None:
     clock = _DeadlineClock()
     runner = _configure_deadline_runner(monkeypatch, clock)
+    runner._use_control_master = True  # Exercise the explicitly enabled mux path on every OS.
     attempt_timeouts: list[float] = []
     commands: list[list[str]] = []
 

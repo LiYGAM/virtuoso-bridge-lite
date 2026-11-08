@@ -15,7 +15,7 @@ import uuid
 from virtuoso_bridge.runtime_paths import state_dir, tmp_dir
 
 
-def prepare_script(client, path, *, timeout=None, expected_sha256=None):
+def prepare_script(client, path, *, timeout=None, expected_sha256=None, expected_files=None):
     deadline = time.monotonic() + timeout if timeout is not None else None
     def remaining():
         if deadline is None:
@@ -49,6 +49,10 @@ def prepare_script(client, path, *, timeout=None, expected_sha256=None):
                 captured[dependency] = dependency.read_bytes()
                 pending.append(dependency)
     bundle_root = Path(os.path.commonpath([str(p.parent) for p in captured]))
+    if expected_files is not None:
+        actual = {str(p): hashlib.sha256(data).hexdigest() for p, data in captured.items()}
+        if not actual or any(expected_files.get(path) != value for path, value in actual.items()):
+            raise ValueError("declared-bundle-changed-before-load")
     bundle_items = [{"source_path": str(p), "relative_path": p.relative_to(bundle_root).as_posix(),
                      "sha256": hashlib.sha256(data).hexdigest()} for p, data in sorted(captured.items())]
     bundle_digest = hashlib.sha256(json.dumps(bundle_items, sort_keys=True).encode()).hexdigest()
@@ -86,6 +90,16 @@ def prepare_script(client, path, *, timeout=None, expected_sha256=None):
             "content_binding": "immutable-entrypoint", "bundle_sha256": bundle_digest, "captured_files": bundle_items,
             "source_map": {artifact_root + "/" + item["relative_path"]: item["source_path"] for item in bundle_items},
             "dependencies": dependencies}
+
+
+def write_prepared_receipt(path, prepared):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Exclusive creation prevents a second invocation from replacing dispatch evidence.
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(prepared, stream, ensure_ascii=False, indent=2)
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def receipt_directory(client):

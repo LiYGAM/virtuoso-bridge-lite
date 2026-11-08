@@ -1,5 +1,39 @@
 # SKILL 脚本开发
 
+## 环境与通用工具目录
+
+`environment` 读取实际 IC build、OS、DISPLAY、CIW PID/start ticks 和 daemon epoch。
+`load` 和 `eval` 的 `--expected-environment environment.json` 在同一请求中校验这些字段，
+不依赖焦点、窗口标题或选择集。`context` 仍用于确实依赖设计窗口和选择集的操作。
+
+```text
+virtuoso-bridge environment -p v231
+virtuoso-bridge tool-catalog
+virtuoso-bridge tool-call rectangles.plan --input plan-input.json -p v231
+```
+
+Python 使用 `virtuoso_bridge.semantic_tools.catalogue()` 和
+`invoke_tool(client, name, values, request_id=...)`，与 CLI 共用 schema 和路由。
+工具包括 environment、context、selection、load、loaded-scripts、rectangles.plan/apply/verify、
+cellview.create-missing/replace 和 report.export。目录中的前置条件及输出验证边界须由调用方读取。
+
+矩形工具先加载包内 `resources/semantic_development.il`；它提供可供 UI/快捷键复用的
+`VBRectLayerPlan`、`VBRectLayerApply`、`VBRectLayerRead`。计划输入为
+`{"layer":"M2","purpose":"drawing"}`。Apply 输入包括返回的 `plan`、环境观测 `environment`
+及显式 `save` 布尔值；Verify 只需 `plan`。候选限于当前可写 layout 中选中的非 pin 矩形，
+最多 2000 个 shape。Apply 复核候选和合法 LPP；过期计划返回已确认的业务失败。
+独立 Verify 比较对象集合、目标 LPP、bbox 和非候选对象，并保留 DRC/LVS 未执行状态。
+应用失败的 completed/failed/unattempted 不代表原子回滚。
+
+新建使用 `cellview.create-missing`；显式写模式替换使用 `cellview.replace`。
+两者的输入为 library/cell/view/view_type/environment，并拒绝已在内存中打开的目标。
+旧 layout/schematic create API 保持原语义。新工具不会把请求方给出的环境或报告当成用户授权。
+
+开发层可向 `load` 传 `--expected-bundle`（files 中的 snapshot_path/sha256）、
+`--request-id` 和 `--prepared-receipt`。加载器在派发前校验实际捕获的所有声明依赖，
+独占写入并 fsync 精确请求摘要；结果未知时以该绑定查询原请求，不能自动重放。
+Bridge 不负责某个开发任务的资料采集、Case 选择或用户问题状态。
+
 ## 读取现场及核对执行目标
 
 ```text

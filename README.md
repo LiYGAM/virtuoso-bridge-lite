@@ -44,6 +44,9 @@ A new infrastructure for **Agentic Analog and Mixed-Signal Design**. LLM Agents 
 
 > **If you are an AI agent**, read [`AGENTS.md`](AGENTS.md) first and follow its setup checklist.
 
+For process-scoped mouse/keyboard input, the optional xdotool adapter, and image matching,
+see the [window input guide](docs/window-input.md).
+
 ## Choose your setup
 
 | You want to... | Use this path | Needs |
@@ -150,7 +153,21 @@ diagnose a daemon/tunnel host mismatch even when the TCP endpoint is wrong.
 On Windows PowerShell, replace the activation line with
 `.\.venv\Scripts\Activate.ps1`.
 
+X11 desktop recording is available through `record-start`, `record-status`,
+`record-stop`, and `record-fetch`, independently of SKILL and input pending.
+See [desktop recording](docs/desktop-recording.md) for GStreamer prerequisites,
+profile isolation, limits, and WebM download examples.
+
 ### Single-connection SSH concurrency
+
+Windows defaults to independent OpenSSH connections because some SSH builds
+fail while handing file descriptors to a multiplexing master. Disabled
+multiplexing explicitly sets `ControlMaster=no`, `ControlPath=none`, and
+`ControlPersist=no`, overriding inherited SSH configuration. Ordinary commands
+can opt in with `VB_FORCE_CONTROL_MASTER=1`. Nonretryable commands (including
+live keyboard/mouse dispatch) always use an independent OpenSSH connection,
+even with that opt-in, and are never replayed after transport failure. An SSH
+failure without conclusive delivery evidence still has an unknown outcome.
 
 OpenSSH `ControlMaster` is not usable with every Windows SSH build. For real
 multi-session multiplexing inside one bridge process, install the Paramiko

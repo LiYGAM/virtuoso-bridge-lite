@@ -393,13 +393,13 @@ class SSHRunner:
 
         # ControlMaster socket path for SSH connection multiplexing.
         # All ssh/scp calls to the same host reuse one TCP connection.
-        # Enabled by default on every OS; set VB_DISABLE_CONTROL_MASTER=1
-        # to opt out if a specific platform trips mux errors.
+        # Windows clients default to independent connections: repeated CLI
+        # invocations must not keep rejoining a broken Git/OpenSSH mux master.
         _disable_cm = os.environ.get("VB_DISABLE_CONTROL_MASTER", "").strip().lower() in ("1", "true", "yes")
         _force_cm = os.environ.get("VB_FORCE_CONTROL_MASTER", "").strip().lower() in ("1", "true", "yes")
         self._use_control_master = (
             self._backend == "openssh"
-            and ((_force_cm or not _disable_cm) if control_master is None else bool(control_master))
+            and ((_force_cm or (os.name != 'nt' and not _disable_cm)) if control_master is None else bool(control_master))
         )
 
         self._control_path = _short_control_path(host, user, jump_host)
@@ -732,6 +732,7 @@ class SSHRunner:
         Set ``retry_transport_errors`` to ``False`` for commands that may
         mutate remote state.  An SSH reset can happen after the remote shell
         has started the command, so automatically replaying it is unsafe.
+        OpenSSH also bypasses multiplexing for these one-shot commands.
         """
         budget = _TimeoutBudget.start(timeout, self._timeout)
         if self._paramiko_backend is not None:
@@ -911,7 +912,7 @@ class SSHRunner:
         attempts = 3 if retry_transport_errors else 1
         last: subprocess.CompletedProcess[bytes] | None = None
         for attempt in range(attempts):
-            cmd = self._build_ssh_base() + ["sh", "-l"]
+            cmd = self._build_ssh_base(control_master=retry_transport_errors) + ["sh", "-l"]
             self._print_cmd(cmd)
             last = subprocess.run(
                 cmd,
@@ -1786,6 +1787,9 @@ class SSHRunner:
                 "-o", f"ControlPath={self._control_path}",
                 "-o", "ControlPersist=3600",
             ]
+        else:
+            # Omitting mux options would allow ~/.ssh/config to re-enable it.
+            opts += ["-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no"]
         if self._ssh_config_path:
             opts += ["-F", str(self._ssh_config_path)]
         if self._ssh_key_path:
@@ -1799,9 +1803,9 @@ class SSHRunner:
             opts += ["-J", jump_target]
         return opts
 
-    def _build_ssh_base(self) -> list[str]:
+    def _build_ssh_base(self, *, control_master: bool = True) -> list[str]:
         cmd: list[str] = [self._ssh_cmd]
-        cmd += self._common_ssh_options()
+        cmd += self._common_ssh_options(control_master=control_master)
         if self._user:
             cmd += [f"{self._user}@{self._host}"]
         else:

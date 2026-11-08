@@ -183,8 +183,9 @@ class _Runner:
                 return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    def upload(self, local_path: Path, remote_path: str):
+    def upload(self, local_path: Path, remote_path: str, timeout=None):
         self.uploads.append((local_path, remote_path))
+        return SimpleNamespace(returncode=0, stderr="")
 
 
 def test_x11_wrapper_lists_and_dismisses_explicit_window(monkeypatch) -> None:
@@ -292,7 +293,8 @@ def test_window_input_refreshes_exact_target_before_sending(monkeypatch) -> None
 
     result = helper.window_input(":1", "0x4203583", "Explorer", "click", 2, 3)
     assert result["sent"] is True
-    assert result["verified"] is True
+    assert result["verified"] is False
+    assert result["postcondition"]["passed"] is None
     assert result["state_before"]["geometry"] == _input_info()["geometry"]
     assert calls[0:2] == [("discover", ":1"), ("xwininfo", "0x4203583")]
     assert calls[2][0:2] == ("send", ":1")
@@ -301,6 +303,10 @@ def test_window_input_refreshes_exact_target_before_sending(monkeypatch) -> None
 
 def test_window_input_raises_and_focuses_target_before_xtest(monkeypatch) -> None:
     helper = _load_helper_module()
+    monkeypatch.setattr(helper, "_configure_keyboard_x11", lambda *a: None)
+    monkeypatch.setattr(helper, "_keyboard_focus", lambda *a: 0x4203583)
+    monkeypatch.setattr(helper, "_keyboard_idle", lambda *a: None)
+    monkeypatch.setattr(helper, "_pointer_geometry_guard", lambda *a, **k: None)
     calls = []
 
     class FakeFunction:
@@ -319,7 +325,7 @@ def test_window_input_raises_and_focuses_target_before_xtest(monkeypatch) -> Non
 
     xlib = FakeLibrary()
     xtst = FakeLibrary()
-    for name in ("XCloseDisplay", "XFlush", "XRaiseWindow", "XSetInputFocus", "XSync"):
+    for name in ("XCloseDisplay", "XFlush", "XRaiseWindow", "XSetInputFocus", "XSync", "XSetErrorHandler", "XGetWindowAttributes", "XTranslateCoordinates"):
         setattr(xlib, name, FakeFunction(name))
     xlib.XOpenDisplay = FakeFunction("XOpenDisplay", result=1234)
     xtst.XTestFakeMotionEvent = FakeFunction("XTestFakeMotionEvent")
@@ -392,6 +398,10 @@ def test_window_input_schedule_supports_bounded_drag_timing() -> None:
 
 def test_window_input_rechecks_fingerprint_after_focus_before_xtest(monkeypatch) -> None:
     helper = _load_helper_module()
+    monkeypatch.setattr(helper, "_configure_keyboard_x11", lambda *a: None)
+    monkeypatch.setattr(helper, "_keyboard_focus", lambda *a: 0x4203583)
+    monkeypatch.setattr(helper, "_keyboard_idle", lambda *a: None)
+    monkeypatch.setattr(helper, "_pointer_geometry_guard", lambda *a, **k: None)
     calls = []
 
     class FakeFunction:
@@ -406,7 +416,7 @@ def test_window_input_rechecks_fingerprint_after_focus_before_xtest(monkeypatch)
         pass
 
     xlib, xtst = FakeLibrary(), FakeLibrary()
-    for name in ("XCloseDisplay", "XFlush", "XRaiseWindow", "XSetInputFocus", "XSync"):
+    for name in ("XCloseDisplay", "XFlush", "XRaiseWindow", "XSetInputFocus", "XSync", "XSetErrorHandler", "XGetWindowAttributes", "XTranslateCoordinates"):
         setattr(xlib, name, FakeFunction(name))
     xlib.XOpenDisplay = FakeFunction("XOpenDisplay", result=1234)
     xtst.XTestFakeMotionEvent = FakeFunction("XTestFakeMotionEvent")
@@ -430,6 +440,10 @@ def test_window_input_rechecks_fingerprint_after_focus_before_xtest(monkeypatch)
 
 def test_window_input_checks_xtest_status_and_releases_failed_drag(monkeypatch) -> None:
     helper = _load_helper_module()
+    monkeypatch.setattr(helper, "_configure_keyboard_x11", lambda *a: None)
+    monkeypatch.setattr(helper, "_keyboard_focus", lambda *a: 0x4203583)
+    monkeypatch.setattr(helper, "_keyboard_idle", lambda *a: None)
+    monkeypatch.setattr(helper, "_pointer_geometry_guard", lambda *a, **k: None)
     calls = []
 
     class FakeFunction:
@@ -444,7 +458,7 @@ def test_window_input_checks_xtest_status_and_releases_failed_drag(monkeypatch) 
         pass
 
     xlib, xtst = FakeLibrary(), FakeLibrary()
-    for name in ("XCloseDisplay", "XFlush", "XRaiseWindow", "XSetInputFocus", "XSync"):
+    for name in ("XCloseDisplay", "XFlush", "XRaiseWindow", "XSetInputFocus", "XSync", "XSetErrorHandler", "XGetWindowAttributes", "XTranslateCoordinates"):
         setattr(xlib, name, FakeFunction(name))
     xlib.XOpenDisplay = FakeFunction("XOpenDisplay", [1234])
     # Start motion succeeds, drag motion fails after button press; finally must release.
@@ -496,7 +510,7 @@ def test_window_input_reports_sent_but_unverified_postcondition(monkeypatch) -> 
     assert result["sent"] is True
     assert result["verified"] is False
     assert result["postcondition"] == {"requested": "still-mapped", "passed": False}
-    assert result["error"] == "window-input postcondition failed"
+    assert result["error"].startswith("window-input postcondition failed")
 
 
 def test_x11_wrapper_builds_live_window_input_command(monkeypatch) -> None:
@@ -511,10 +525,12 @@ def test_x11_wrapper_builds_live_window_input_command(monkeypatch) -> None:
         x=20, y=30, button=1, allow_live=True,
     )
 
-    assert result == [{"sent": True, "action": "click"}]
+    assert result == [{"sent": True, "action": "click", "retry_safe": False,
+                      "helper_receipt": {"sent": True, "action": "click"},
+                      "transport": {"returncode": 0, "stdout": '{"sent":true,"action":"click"}\n', "stderr": ""}}]
     command = next(cmd for cmd in runner.commands if "--window-input" in cmd)
     assert "--window-input 0x4203583" in command
-    assert "--expect-title 'ADE Explorer'" in command
+    assert "--expect-title-base64 QURFIEV4cGxvcmVy" in command
     assert "--action click" in command
     assert "--x 20 --y 30" in command
     assert "--button 1" in command
@@ -530,7 +546,8 @@ def test_x11_wrapper_refuses_window_input_without_live_acknowledgement(monkeypat
         runner, "designer", "0x4203583", expect_title="ADE", action="move", x=1, y=1,
     )
 
-    assert result == [{"error": "--allow-live is required"}]
+    assert result[0]["error"] == "--allow-live is required"
+    assert result[0]["completion"] == "not-sent" and not result[0]["retry_safe"]
     assert runner.commands == []
 
 
@@ -546,7 +563,11 @@ def test_x11_wrapper_allows_dry_run_without_live_acknowledgement(monkeypatch) ->
         dry_run=True, postcondition="still-mapped",
     )
 
-    assert result == [{"sent": False, "dry_run": True}]
+    assert len(result) == 1
+    assert result[0]['sent'] is False and result[0]['dry_run'] is True
+    assert result[0]['retry_safe'] is False
+    assert result[0]['helper_receipt'] == {"sent": False, "dry_run": True}
+    assert result[0]['transport']['returncode'] == 0
     command = next(cmd for cmd in runner.commands if "--window-input" in cmd)
     assert "--dry-run" in command
     assert "--allow-live" not in command

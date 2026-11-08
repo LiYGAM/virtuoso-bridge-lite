@@ -16,6 +16,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Image matching runs on the client; the EDA VM needs no OpenCV installation.
+visual = ["opencv-python-headless>=4.8,<5", "numpy>=1.23"]
 # Schematic → Visio export (`virtuoso-bridge export-visio`).  Drives
 # Microsoft Visio via COM, Windows-only.  The pure model layer in
 # `virtuoso/visio.py` has no extra deps and stays importable everywhere.
@@ -34,7 +36,7 @@ virtuoso-bridge = "virtuoso_bridge.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"virtuoso_bridge.resources" = [".env_template"]
+"virtuoso_bridge.resources" = [".env_template", "*.il"]
 "virtuoso_bridge.virtuoso.basic.resources" = ["*.il", "*.py"]
 "virtuoso_bridge.virtuoso.maestro" = ["*.yaml"]
 

@@ -94,14 +94,36 @@ def _ensure_helper(
     """
     if runner is None:
         return str(_HELPER_SCRIPT)
+    import uuid
+    digest = hashlib.sha256(_HELPER_SCRIPT.read_bytes()).hexdigest()[:16]
     remote_dir = default_virtuoso_bridge_dir(user, "x11", resolve_client_id(profile))
-    remote_path = f"{remote_dir}/x11_dismiss_dialog.py"
-    runner.run_command(f"mkdir -p {remote_dir}")
-    runner.upload(_HELPER_SCRIPT, remote_path)
+    key = (user, profile, digest, remote_dir)
+    cached = getattr(runner, "_vb_x11_helper", None)
+    if cached and cached[0] == key:
+        return cached[1]
+    remote_path = f"{remote_dir}/x11_{digest}.py"
+    temporary = remote_path + "." + uuid.uuid4().hex + ".tmp"
+    made = runner.run_command(f"mkdir -p {shlex.quote(remote_dir)}", timeout=15)
+    if made.returncode:
+        raise RuntimeError(made.stderr or "Cannot prepare X11 helper directory")
+    try:
+        uploaded = runner.upload(_HELPER_SCRIPT, temporary, timeout=20)
+        if uploaded.returncode:
+            raise RuntimeError(uploaded.stderr or "Cannot upload X11 helper")
+        installed = runner.run_command(
+            f"chmod 600 {shlex.quote(temporary)} && mv -f -- {shlex.quote(temporary)} {shlex.quote(remote_path)}",
+            timeout=15)
+        if installed.returncode:
+            raise RuntimeError(installed.stderr or "Cannot install X11 helper")
+    except Exception:
+        runner.run_command(f"rm -f -- {shlex.quote(temporary)}", timeout=10)
+        raise
+    runner._vb_x11_helper = (key, remote_path)
     return remote_path
 
 
-def capture_screen(runner, user, output, *, profile=None, display=None, window_id=None):
+def capture_screen(runner, user, output, *, profile=None, display=None, window_id=None,
+                   expected_pid=None, client_area=False):
     """Capture the X11 desktop over SSH, without creating a SKILL client."""
     import shutil
     import tempfile
@@ -113,13 +135,17 @@ def capture_screen(runner, user, output, *, profile=None, display=None, window_i
     script = _ensure_helper(runner, user, profile)
     py = _detect_remote_python(runner)
     capture_id = None
+    if client_area and (not window_id or expected_pid is None):
+        raise ValueError("client_area capture requires window_id and expected_pid")
     if window_id:
-        matches = [w for w in list_windows(runner, user, display, profile)
+        inventory = (input_targets(runner, user, pid=expected_pid, display=display, profile=profile)
+                     if expected_pid is not None else list_windows(runner, user, display, profile))
+        matches = [w for w in inventory
                    if w.get("window_id") == window_id and w.get("mapped")]
         if len(matches) != 1:
             raise ValueError("Target window is not uniquely mapped")
-        capture_id = int(matches[0].get("frame_id") or window_id, 16)
-        # System PyGTK captures a drawable without activating or moving it.
+        capture_id = int(window_id if client_area else matches[0].get("frame_id") or window_id, 0)
+        # Capture visible root pixels so transient popups are not black holes.
         py = "env -u LD_LIBRARY_PATH -u LD_PRELOAD /usr/bin/python"
     remote = "/tmp/vb-screen-" + uuid.uuid4().hex + ".png"
     # Reuse process-based DISPLAY/XAUTHORITY detection, including on blocked CIWs.
@@ -133,14 +159,19 @@ def capture_screen(runner, user, output, *, profile=None, display=None, window_i
         + "os.environ.pop('LD_LIBRARY_PATH',None); os.environ.pop('LD_PRELOAD',None); "
         + f"subprocess.check_call(['timeout','15','gnome-screenshot','-f',{remote!r}])"
     )
+    if expected_pid is not None:
+        code = code.replace(f"m['find_x11_env']({user!r})", f"m['_read_process_x11_env']({int(expected_pid)})")
     if capture_id is not None:
         code = code[:code.index("subprocess.check_call(")] + (
             "import gtk; "
             f"w=gtk.gdk.window_foreign_new({capture_id}); "
             "assert w is not None, 'Window disappeared'; "
             "width,height=w.get_size(); "
+            "assert 0<width*height<=16000000, 'Capture is oversized'; "
+            "root=gtk.gdk.get_default_root_window(); ox,oy=w.get_origin(); rw,rh=root.get_size(); "
+            "assert ox>=0 and oy>=0 and ox+width<=rw and oy+height<=rh, 'Window is outside screen'; "
             "p=gtk.gdk.Pixbuf(gtk.gdk.COLORSPACE_RGB,False,8,width,height); "
-            "assert p.get_from_drawable(w,w.get_colormap(),0,0,0,0,width,height), 'Cannot capture window'; "
+            "assert p.get_from_drawable(root,root.get_colormap(),ox,oy,0,0,width,height), 'Cannot capture window'; "
             f"p.save({remote!r},'png')"
         )
     try:
@@ -157,6 +188,11 @@ def capture_screen(runner, user, output, *, profile=None, display=None, window_i
             result = _run(runner, f"{py} {shlex.quote(launch_path)}", timeout=20)
         if result.returncode:
             raise RuntimeError(result.stderr or result.stdout or "Desktop capture failed")
+        if window_id:
+            after = (input_targets(runner, user, pid=expected_pid, display=display, profile=profile)
+                     if expected_pid is not None else list_windows(runner, user, display, profile))
+            if [w for w in after if w.get('window_id')==window_id and w.get('mapped')] != matches:
+                raise RuntimeError('Window changed during screenshot capture')
         output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="vb-screen-") as folder:
             local = Path(folder) / "screen.png"
@@ -173,7 +209,9 @@ def capture_screen(runner, user, output, *, profile=None, display=None, window_i
                 with output.open("xb") as destination:
                     shutil.copyfileobj(source, destination)
         return {"status": "success", "output": str(output), "transport": "x11-ssh",
-                "skill_executed": False, "window_id": window_id}
+                "skill_executed": False, "window_id": window_id,
+                "capture_scope": "visible-rectangle" if window_id else "desktop",
+                "client_area": client_area, "may_include_overlapping_windows": True}
     finally:
         _run(runner, f"rm -f -- {shlex.quote(remote)} {shlex.quote(remote + '.py')}", timeout=10)
 
@@ -330,6 +368,7 @@ def window_input(
     post_expect_title: str | None = None,
     display: str | None = None,
     profile: str | None = None,
+    **input_options: Any,
 ) -> list[dict[str, Any]]:
     """Send explicitly opted-in pointer or keyboard input to a child window.
 
@@ -339,14 +378,35 @@ def window_input(
     the same safety contract as the public CLI.
     """
     if not allow_live and not dry_run:
-        return [{"error": "--allow-live is required"}]
-    load_vb_env()
-    script = _ensure_helper(runner, user, profile)
-    py = _detect_remote_python(runner)
-    resolved = _get_display(display)
+        return [{"error": "--allow-live is required", "sent": False, "completion": "not-sent",
+                 "verified": False, "retry_safe": False}]
+    audit_context = input_options.pop('audit_context', None)
+    request = dict(window_id=window_id, expect_title=expect_title, action=action,
+                   x=x, y=y, text=text, key=key, button=button, to_x=to_x, to_y=to_y,
+                   settle_ms=settle_ms, hold_ms=hold_ms, drag_duration_ms=drag_duration_ms,
+                   drag_steps=drag_steps, postcondition=postcondition, post_expect_title=post_expect_title)
+    request.update(input_options)
+    request = {k: v for k, v in request.items() if v is not None}
+    try:
+        import runpy
+        runpy.run_path(str(_HELPER_SCRIPT))['validate_window_input_request'](request)
+        load_vb_env()
+        script = _ensure_helper(runner, user, profile)
+        py = _detect_remote_python(runner)
+        resolved = _get_display(display)
+    except Exception as exc:
+        result=dict(error=str(exc), stage='before-helper-dispatch', sent=False,
+                    events_sent=0, completion='not-sent', retry_safe=False, verified=False,
+                    helper_sha256=None)
+        if audit_context is not None:
+            result.update(context=audit_context,operation_id=audit_context['operation_id'],
+                          parameters_sha256=audit_context['parameters_sha256'])
+        return [result]
+    import base64
+    encoded_title = base64.b64encode(expect_title.encode("utf-8")).decode("ascii")
     cmd = (
-        f"{py} {script} --window-input {shlex.quote(window_id)} "
-        f"--expect-title {shlex.quote(expect_title)} "
+        f"{py} {shlex.quote(script)} --window-input {shlex.quote(window_id)} "
+        f"--expect-title-base64 {shlex.quote(encoded_title)} "
         f"--action {shlex.quote(action)} "
         f"--button {int(button)} --settle-ms {int(settle_ms)} "
         f"--hold-ms {int(hold_ms)} --drag-duration-ms {int(drag_duration_ms)} "
@@ -371,24 +431,98 @@ def window_input(
     if to_y is not None:
         cmd += f" --to-y {int(to_y)}"
     if post_expect_title is not None:
-        cmd += f" --post-expect-title {shlex.quote(post_expect_title)}"
+        encoded_post_title = base64.b64encode(post_expect_title.encode("utf-8")).decode("ascii")
+        cmd += f" --post-expect-title-base64 {shlex.quote(encoded_post_title)}"
+    if input_options:
+        import base64
+        encoded = base64.b64encode(json.dumps(input_options, allow_nan=False).encode("utf-8")).decode("ascii")
+        cmd += f" --input-options-base64 {shlex.quote(encoded)}"
     if resolved:
-        cmd += f" {resolved}"
-    if action in ("text", "key"):
-        try:
-            results = _parse_result(_run(runner, cmd, timeout=15, retry_transport_errors=False))
-        except Exception as exc:
-            results = [{"error": "keyboard transport failed: %s" % exc}]
-    else:
-        results = _parse_result(_run(runner, cmd, timeout=15))
-    if action in ("text", "key"):
-        if not results:
-            results = [{"error": "keyboard helper returned no receipt"}]
-        for result in results:
-            result["retry_safe"] = False
-            if "error" in result and "completion" not in result:
-                result["completion"] = "unknown"
+        cmd += f" {shlex.quote(resolved)}"
+    if audit_context is not None:
+        payload = dict(context=audit_context, request=request, dry_run=dry_run)
+        encoded = base64.b64encode(json.dumps(payload).encode('utf-8')).decode('ascii')
+        cmd = f"{py} {shlex.quote(script)} --audited-input-base64 {shlex.quote(encoded)}"
+    try:
+        wire = _run(runner, cmd, timeout=90, retry_transport_errors=False)
+        results = _parse_result(wire)
+        transport = dict(returncode=wire.returncode,stdout=wire.stdout,stderr=wire.stderr)
+    except Exception as exc:
+        results = [{"error": "input transport failed: %s" % exc}]
+        transport = dict(returncode=None,exception=str(exc),stdout=None,stderr=None)
+    if len(results) != 1 or not isinstance(results[0], dict):
+        results = [{"error": "input helper returned no unambiguous receipt"}]
+    for result in results:
+        result['helper_receipt'] = dict(result)
+        result['transport'] = transport
+        if transport['returncode'] != 0:
+            result.update(completion='unknown',sent=None,events_sent=None,verified=False,
+                          stage='transport-uncertain',error='Input transport failed; inspect preserved helper receipt and exact ledger')
+        if audit_context is not None:
+            result.setdefault('context',audit_context)
+            result.setdefault('operation_id',audit_context['operation_id'])
+            result.setdefault('parameters_sha256',audit_context['parameters_sha256'])
+            result.setdefault('helper_sha256',None)
+            result.setdefault('sent',None)
+            result.setdefault('events_sent',None)
+            result.setdefault('stage','helper-dispatch-attempted')
+        result["retry_safe"] = False
+        if "error" in result:
+            result["verified"] = False
+        if "error" in result and "completion" not in result:
+            result["completion"] = "unknown"
     return results
+
+
+def input_targets(runner, user, *, pid: int, display=None, profile=None):
+    """Inspect process-owned mapped windows, including transient popups."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        raise ValueError("pid must be a positive integer")
+    script = _ensure_helper(runner, user, profile)
+    py = _detect_remote_python(runner)
+    cmd = f"{py} {shlex.quote(script)} --input-targets --pid {pid}"
+    resolved = _get_display(display)
+    if resolved:
+        cmd += f" {shlex.quote(resolved)}"
+    items = _parse_result(_run(runner, cmd, timeout=20))
+    if len(items) != 1 or not isinstance(items[0], dict) or "windows" not in items[0]:
+        raise RuntimeError(f"Cannot inspect input targets: {items}")
+    return items[0]["windows"]
+
+
+def wait_for_window(runner, user, *, pid: int, expect_title: str, timeout=10,
+                    window_id=None, expected_parent=None, display=None, profile=None):
+    """Wait read-only for exactly one process-owned window with an exact title."""
+    import math
+    if not expect_title or not math.isfinite(timeout) or not 0 <= timeout <= 60:
+        raise ValueError("exact title and a finite timeout from 0 to 60 seconds are required")
+    parent = hex(int(str(expected_parent), 0)) if expected_parent is not None else None
+    target = hex(int(str(window_id), 0)) if window_id is not None else None
+    deadline = time.monotonic() + timeout
+    while True:
+        matches = [w for w in input_targets(runner, user, pid=pid, display=display, profile=profile)
+                   if w.get("title") == expect_title
+                   and (target is None or w["window_id"] == target)
+                   and (parent is None or w.get("transient_for") == parent)]
+        if len(matches) > 1:
+            raise ValueError("Ambiguous windows; specify window_id or expected_parent")
+        if matches:
+            return matches[0]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("No matching mapped window before timeout")
+        time.sleep(min(0.2, remaining))
+
+
+def wait_and_input(runner, user, *, pid, expect_title, timeout=10, window_id=None,
+                   expected_parent=None, display=None, profile=None, **options):
+    """Wait for a unique target, dispatch once, then check the requested postcondition."""
+    target = wait_for_window(runner, user, pid=pid, expect_title=expect_title,
+                             timeout=timeout, window_id=window_id, expected_parent=expected_parent,
+                             display=display, profile=profile)
+    return window_input(runner, user, target["window_id"], expect_title=expect_title,
+                        expected_pid=pid, expected_parent=expected_parent,
+                        display=display, profile=profile, **options)
 
 
 def dismiss_dialogs(

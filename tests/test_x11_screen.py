@@ -56,3 +56,18 @@ def test_missing_window_and_existing_output(monkeypatch, tmp_path):
     with pytest.raises(ValueError):
         x11.capture_screen(Runner(), "u", existing)
     assert existing.read_bytes() == b"keep"
+
+
+def test_cli_screen_forwards_bound_pid_for_private_display(monkeypatch, tmp_path):
+    from virtuoso_bridge import cli
+    monkeypatch.setattr(cli, "_load_cli_env", lambda: None)
+    monkeypatch.setattr(cli, "_make_ssh_runner", lambda: (None, "u"))
+    monkeypatch.setattr(cli, "_get_cli_profile", lambda: "worker_a")
+    seen = {}
+    def capture(*args, **kwargs):
+        seen.update(kwargs)
+        return {"status": "success", "skill_executed": False}
+    monkeypatch.setattr(x11, "capture_screen", capture)
+    assert cli.cli_screen(str(tmp_path / "a.png"), ":2", "0xa00013", 8180) == 0
+    assert seen["expected_pid"] == 8180
+    assert seen["display"] == ":2"

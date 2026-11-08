@@ -1045,6 +1045,37 @@ let((result winName ciwNum)
 
     # -- X11 dialog recovery (bypasses SKILL channel) ----------------------
 
+    def _input_transport(self):
+        runner = self.gui_runner
+        user = (getattr(runner, "user", None) or os.getenv("VB_REMOTE_USER")
+                or os.getenv("USER") or os.getenv("USERNAME") or "local")
+        profile = getattr(self._tunnel, "_profile", None) if self._tunnel else None
+        return runner, user, profile
+
+    def input_targets(self, *, pid, **options):
+        """Read mapped windows belonging to one explicitly selected Virtuoso PID."""
+        from virtuoso_bridge.virtuoso import x11
+        runner, user, profile = self._input_transport()
+        return x11.input_targets(runner, user, pid=pid, profile=profile, **options)
+
+    def window_input(self, window_id, **options):
+        """Send one opted-in input operation; never automatically replay it."""
+        from virtuoso_bridge.virtuoso import x11
+        runner, user, profile = self._input_transport()
+        return x11.window_input(runner, user, window_id, profile=profile, **options)
+
+    def wait_and_input(self, **options):
+        """Wait for a unique process-owned window, act once, and verify."""
+        from virtuoso_bridge.virtuoso import x11
+        runner, user, profile = self._input_transport()
+        return x11.wait_and_input(runner, user, profile=profile, **options)
+
+    def click_image(self, **options):
+        """Optional template matching; defaults to a dry run."""
+        from virtuoso_bridge.virtuoso.visual_input import click_image
+        runner, user, profile = self._input_transport()
+        return click_image(runner, user, profile=profile, **options)
+
     def dismiss_dialog(self, display: str | None = None, *, allow_legacy_bulk: bool = False) -> list[dict]:
         """Explicit opt-in legacy bulk dismissal, refused in shared mode.
 
@@ -1677,6 +1708,9 @@ let((result winName ciwNum)
 
     def load_il(self, path: str | Path, timeout: int | None = None, *,
                 expected_sha256: str | None = None, expected_context: dict | None = None,
+                expected_environment: dict | None = None, request_id: str | None = None,
+                expected_files: dict | None = None,
+                prepared_receipt_path: str | Path | None = None,
                 target: dict | None = None, mode: str = "a", view_type: str | None = None,
                 require_window: bool = False, save: bool = False) -> VirtuosoResult:
         """Load a fixed entrypoint snapshot, optionally guarded in the same request."""
@@ -1687,7 +1721,8 @@ let((result winName ciwNum)
         try:
             if save and target is None:
                 raise ValueError("Saving a development load requires an explicit target")
-            prepared = prepare_script(self, path, timeout=self._remaining_timeout(deadline), expected_sha256=expected_sha256)
+            prepared = prepare_script(self, path, timeout=self._remaining_timeout(deadline), expected_sha256=expected_sha256,
+                                      **({"expected_files": expected_files} if expected_files is not None else {}))
             skill_command = f'load("{_escape_for_skill_evalstring_source(prepared["artifact_path"])}")'
             skill_command = managed_load_command(skill_command, prepared)
             if target is not None:
@@ -1695,12 +1730,21 @@ let((result winName ciwNum)
                                                require_window=require_window, save=save)
             if expected_context is not None:
                 skill_command = guard_context(skill_command, expected_context)
+            if expected_environment is not None:
+                from virtuoso_bridge.virtuoso.environment import guard_environment
+                skill_command = guard_environment(skill_command, expected_environment)
             prepared.update(started_at=time.time(), status="dispatch-pending-or-unknown", target=target)
+            prepared.update(expected_environment=expected_environment, request_id=request_id)
+            prepared["request_digest_sha256"] = hashlib.sha256(("mutating\x00" + skill_command).encode("utf-8")).hexdigest()
             write_receipt(self, prepared)
+            if prepared_receipt_path is not None:
+                from virtuoso_bridge.script_loading import write_prepared_receipt
+                write_prepared_receipt(prepared_receipt_path, prepared)
         except Exception as e:
             return VirtuosoResult(
                 status=ExecutionStatus.ERROR,
                 errors=[f"Failed to prepare IL path: {e}"],
+                request_id=request_id,
                 operation_class=OperationClass.MUTATING,
                 completion=CompletionStatus.NOT_DISPATCHED,
             )
@@ -1709,6 +1753,7 @@ let((result winName ciwNum)
             skill_command,
             timeout=self._remaining_timeout(deadline),
             operation_class=OperationClass.MUTATING,
+            **({"request_id": request_id} if request_id is not None else {}),
         )
 
         if self._log_to_ciw and result.status == ExecutionStatus.SUCCESS:

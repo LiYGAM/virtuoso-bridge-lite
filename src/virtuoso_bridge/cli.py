@@ -533,19 +533,6 @@ def _restart_timeout(timeout: float) -> float:
         raise ValueError("Restart timeout must be a finite positive number") from exc
 
 
-def _restart_heartbeat_is_fresh(
-    ledger: dict[str, object],
-    *,
-    now: float | None = None,
-) -> bool:
-    try:
-        heartbeat = float(ledger.get("heartbeat_at_epoch"))
-    except (TypeError, ValueError):
-        return False
-    current = time.time() if now is None else now
-    return heartbeat <= current + 1.0 and current - heartbeat <= 5.0
-
-
 def _restart_staged_state_reason(
     state: dict[str, object],
     profile: str | None,
@@ -622,7 +609,7 @@ def _restart_daemon_one(
     """
     from virtuoso_bridge.daemon_guard import check_daemon_user
     from virtuoso_bridge.models import ExecutionStatus, OperationClass
-    from virtuoso_bridge.transport.tunnel import SSHClient, resolve_auth_token
+    from virtuoso_bridge.transport.tunnel import SSHClient, heartbeat_is_fresh, resolve_auth_token
     from virtuoso_bridge.virtuoso.basic.bridge import VirtuosoClient
     from virtuoso_bridge.virtuoso.ops import escape_skill_string
 
@@ -715,7 +702,7 @@ def _restart_daemon_one(
             str(preflight.get("daemon_epoch") or ""),
             str(preflight.get("daemon_build_sha256") or ""),
         )
-        if not all(identity) or not _restart_heartbeat_is_fresh(preflight):
+        if not all(identity) or not heartbeat_is_fresh(preflight):
             print(
                 f"[warning] Refusing to restart daemon{label}: "
                 "the running daemon identity or heartbeat is stale."
@@ -797,14 +784,14 @@ def _restart_daemon_one(
     if (
         final_identity != (old_epoch, running_build)
         or not _restart_has_exclusive_admission(final_preflight)
-        or not _restart_heartbeat_is_fresh(final_preflight)
+        or not heartbeat_is_fresh(final_preflight)
         or final_busy is not None
     ):
         reason = final_busy or "daemon identity/heartbeat changed during the final guard"
         print(f"[warning] Refusing to restart daemon{label}: {reason}.")
         return False
 
-    restart_wall_time = time.time()
+    dispatch_started = time.monotonic()
     try:
         result = client.execute_skill(
             skill,
@@ -861,15 +848,10 @@ def _restart_daemon_one(
         if isinstance(current, dict):
             epoch = str(current.get("daemon_epoch") or "")
             build = str(current.get("daemon_build_sha256") or "")
-            heartbeat = current.get("heartbeat_at_epoch")
-            try:
-                heartbeat_value = float(heartbeat)
-                heartbeat_fresh = (
-                    heartbeat_value >= restart_wall_time - 1.0
-                    and time.time() - heartbeat_value <= 5.0
-                )
-            except (TypeError, ValueError):
-                heartbeat_fresh = False
+            # A heartbeat from the replacement must also fit the dispatch window.
+            heartbeat_fresh = heartbeat_is_fresh(current) and (
+                current["heartbeat_age_seconds"] <= time.monotonic() - dispatch_started + 1.0
+            )
             dispatch_attributed = _restart_dispatch_attributed(
                 current,
                 dispatch_request_id,
@@ -1034,7 +1016,9 @@ def cli_autoload(action: str, *, timeout: float = 10.0) -> int:
 
 # -- status -----------------------------------------------------------------
 
-def _state_or_local_daemon_token(state: dict | None, profile: str | None) -> str | None:
+def _state_or_local_daemon_token(
+    state: dict | None, profile: str | None, *, ssh_client=None, timeout: float = 5.0,
+) -> str | None:
     """Token for a bare diagnostics client: SSH fetch or local read.
 
     The token never lives in state.json (normally readable); it is fetched
@@ -1048,19 +1032,23 @@ def _state_or_local_daemon_token(state: dict | None, profile: str | None) -> str
     remote = bool((state or {}).get("remote_host")) and not _is_localhost(
         (state or {}).get("remote_host")
     )
+    if ssh_client is not None:
+        remote = ssh_client.ssh_runner is not None
     if remote:
         try:
             from virtuoso_bridge.transport.tunnel import SSHClient
 
-            ssh = SSHClient.from_env(keep_remote_files=True, profile=profile, create_auth_token=False)
+            ssh = ssh_client if ssh_client is not None else SSHClient.from_env(
+                keep_remote_files=True, profile=profile, create_auth_token=False)
             try:
                 result = ssh.ssh_runner.run_command(
-                    "cat ~/.virtuoso-bridge/bridge_token 2>/dev/null", timeout=5,
+                    "cat ~/.virtuoso-bridge/bridge_token 2>/dev/null", timeout=timeout,
                 )
                 token = (result.stdout or "").strip()
                 return token.lower() if result.returncode == 0 and daemon_auth.is_valid_token(token) else None
             finally:
-                ssh.close()
+                if ssh_client is None:
+                    ssh.close()
         except Exception as exc:
             print(f"[warning] daemon token unavailable: {exc}")
             return None
@@ -1555,7 +1543,7 @@ def cli_deployment_status(*, timeout: float = 10.0) -> int:
 def cli_session_status(*, expected_epoch: str, timeout: float = 15.0) -> int:
     """Inspect a pinned, idle session without making CIW calls or staging files."""
     _load_cli_env()
-    from virtuoso_bridge.transport.tunnel import SSHClient
+    from virtuoso_bridge.transport.tunnel import SSHClient, heartbeat_is_fresh
     profile = _get_cli_profile()
     deadline = time.monotonic() + _positive_finite_timeout(timeout)
     ledger = SSHClient.read_request_status(profile, timeout=_restart_remaining(deadline, "session ledger"))
@@ -1564,7 +1552,7 @@ def cli_session_status(*, expected_epoch: str, timeout: float = 15.0) -> int:
     reason = _restart_busy_reason(ledger)
     if (reason or type(ledger.get("queue_depth")) is not int or ledger["queue_depth"] != 0
             or type(ledger.get("daemon_pid")) is not int or ledger["daemon_pid"] <= 0
-            or not _restart_heartbeat_is_fresh(ledger)):
+            or not heartbeat_is_fresh(ledger)):
         raise RuntimeError(reason or "Session heartbeat is stale")
     deployment = SSHClient.deployment_status(profile, timeout=_restart_remaining(deadline, "loaded identity"))
     if (not expected_epoch or ledger.get("daemon_epoch") != expected_epoch
@@ -1774,6 +1762,7 @@ def _classify_request_reconciliation(
         "request_digest_sha256": request.get("request_digest_sha256"),
         "daemon_epoch": payload.get("daemon_epoch") if payload else None,
         "heartbeat_at_epoch": payload.get("heartbeat_at_epoch") if payload else None,
+        "heartbeat_age_seconds": payload.get("heartbeat_age_seconds") if payload else None,
     }
     if state not in _REQUEST_PENDING_STATES:
         result["terminal_proof"] = request.get("terminal_proof")

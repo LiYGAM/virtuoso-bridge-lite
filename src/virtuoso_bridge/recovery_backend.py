@@ -4,11 +4,12 @@ from __future__ import annotations
 import base64
 import importlib.resources
 import json
+import math
 import shlex
 import time
 
 from virtuoso_bridge.recovery import RecoveryRefused, TERMINAL
-from virtuoso_bridge.transport.tunnel import SSHClient, _is_localhost
+from virtuoso_bridge.transport.tunnel import SSHClient, _is_localhost, heartbeat_is_fresh
 from virtuoso_bridge.transport.ssh import SSHRunner
 from virtuoso_bridge.resources.recovery_control import retired_lifecycle
 from virtuoso_bridge.runtime_paths import state_dir
@@ -78,7 +79,10 @@ class BridgeRecoveryBackend:
             raise RecoveryRefused("saved-profile-configuration-mismatch")
         state = SSHClient.read_state(self.profile) or {}
         ledger = self.ledger() or {}
+        received_at = time.monotonic()
         probe = self._control("inspect", state=state)
+        # Existing remote authorizations use absolute UTC expiration timestamps.
+        authorization_clock_aligned = abs(probe["now"] - time.time()) < 5
         banner, ciw = probe["identity"], probe["ciw"]
         completed = dict(probe.get("completed_recoveries", {}))
         receipts = state_dir() / "verified-restarts" / self.profile
@@ -106,9 +110,7 @@ class BridgeRecoveryBackend:
             and banner.get("pid") == str(ledger.get("daemon_pid")) and banner.get("deployment_id") == state.get("deployment_id")
             and banner.get("il_sha256") == state.get("deployed_il_sha256")
             and ledger.get("daemon_build_sha256") == state.get("deployed_daemon_sha256")
-            and abs(probe["now"] - time.time()) < 5 and daemon.get("known"))
-        heartbeat = ledger.get("heartbeat_at_epoch", 0)
-        heartbeat_fresh = isinstance(heartbeat, (int, float)) and -1 <= time.time() - heartbeat <= 5
+            and daemon.get("known"))
         requests = ledger.get("requests")
         idle = bool(isinstance(requests, list) and ledger.get("queue_depth") == 0
                     and not ledger.get("active_request_id") and not ledger.get("exclusive_request_id")
@@ -117,10 +119,13 @@ class BridgeRecoveryBackend:
         blocking = [{"request_id": r.get("request_id"), "state": r.get("state"),
                      "admitted_daemon_epoch": r.get("admitted_daemon_epoch")}
                     for r in (requests or []) if r.get("state") not in TERMINAL and not retired_lifecycle(r, completed)]
+        transport_available = SSHClient.is_running(self.profile)
+        fresh = heartbeat_is_fresh(ledger, elapsed=time.monotonic() - received_at)
         return {"identity": identity, "deployment": deployment, "identity_verified": verified,
                 "blocking_requests": blocking,
-                "daemon_alive": daemon.get("alive"), "heartbeat_fresh": heartbeat_fresh, "idle": idle,
-                "transport_available": SSHClient.is_running(self.profile), "ledger": ledger,
+                "daemon_alive": daemon.get("alive"), "heartbeat_fresh": fresh, "idle": idle,
+                "authorization_clock_aligned": authorization_clock_aligned,
+                "transport_available": transport_available, "ledger": ledger,
                 "banner": banner, "ciw": ciw, "state": state, "log_cursor": probe.get("log_cursor"),
                 "completed_recoveries": completed,
                 "relaunch_supported": banner.get("recovery_mailbox_version") == "1"
@@ -132,6 +137,7 @@ class BridgeRecoveryBackend:
     def authorize(self, policy):
         snapshot = self.snapshot()
         if snapshot["identity"] != policy["identity"]: raise RecoveryRefused("grant-target-changed")
+        if not snapshot["authorization_clock_aligned"]: raise RecoveryRefused("authorization-clock-skew")
         return self._control("authorize", **self._target_args(snapshot), policy_id=policy["policy_id"],
                              expires_at=policy["expires_at"], actions=policy["actions"],
                              daemon_path=snapshot["state"]["deployed_daemon_path"], setup_path=snapshot["state"]["setup_path"],
@@ -144,18 +150,41 @@ class BridgeRecoveryBackend:
 
     def transport_available(self): return SSHClient.is_running(self.profile)
 
+    def _wait_for_health_ledger(self, expected):
+        from virtuoso_bridge.cli import _restart_busy_reason
+
+        terminal = expected.get("terminal_request")
+        deadline = time.monotonic() + self.budget()
+        while time.monotonic() < deadline:
+            ledger = self.ledger()
+            if (not ledger or _restart_busy_reason(ledger)
+                    or any(ledger.get(k) != expected[k] for k in ("daemon_epoch", "daemon_build_sha256"))):
+                raise RecoveryRefused("fresh-idle-daemon-identity-required")
+            if terminal is not None:
+                matches = [r for r in ledger.get("requests", []) if r.get("request_id") == terminal["request_id"]]
+                if matches != [terminal]:
+                    raise RecoveryRefused("terminal-proof-not-stable")
+            if heartbeat_is_fresh(ledger):
+                return
+            age = ledger.get("heartbeat_age_seconds")
+            if (terminal is None or type(age) not in (int, float) or not math.isfinite(age)
+                    or age <= 5):
+                raise RecoveryRefused("fresh-idle-daemon-identity-required")
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+        raise RecoveryRefused("recovery-budget-exhausted")
+
     def health(self, expected):
         from virtuoso_bridge.virtuoso.basic.bridge import VirtuosoClient
         from virtuoso_bridge.models import OperationClass
-        from virtuoso_bridge.cli import _restart_busy_reason, _restart_heartbeat_is_fresh
-        ledger = self.ledger()
-        if (not ledger or _restart_busy_reason(ledger) or not _restart_heartbeat_is_fresh(ledger)
-                or ledger.get("daemon_epoch") != expected["daemon_epoch"]
-                or ledger.get("daemon_build_sha256") != expected["daemon_build_sha256"]):
-            raise RecoveryRefused("fresh-idle-daemon-identity-required")
+        from virtuoso_bridge.cli import _state_or_local_daemon_token
+
+        self._wait_for_health_ledger(expected)
         state = SSHClient.read_state(self.profile) or {}
+        token = _state_or_local_daemon_token(state, self.profile, ssh_client=self.ssh, timeout=min(self.budget(), 5))
+        if not token:
+            raise RecoveryRefused("daemon-auth-token-unavailable")
         client = VirtuosoClient(host="127.0.0.1", port=int(state["port"]), profile=self.profile,
-                                auth_token=self.ssh.auth_token, log_to_ciw=False, timeout=min(self.budget(), 5))
+                                daemon_token=token, log_to_ciw=False, timeout=min(self.budget(), 5))
         result = client.execute_skill("1+1", timeout=min(self.budget(), 5), operation_class=OperationClass.READ_ONLY)
         if (str(result.completion.value) != "confirmed" or result.output != "2" or result.errors
                 or result.protocol_version != 3 or result.metadata.get("frame_integrity") != "verified"
@@ -167,6 +196,7 @@ class BridgeRecoveryBackend:
         snapshot = self.snapshot()
         if snapshot["identity"] != pending["expected"]["identity"] or not snapshot["idle"]:
             raise RecoveryRefused("lifecycle-preflight-changed")
+        if not snapshot["authorization_clock_aligned"]: raise RecoveryRefused("authorization-clock-skew")
         if not snapshot.get("log_cursor"): raise RecoveryRefused("ciw-log-cursor-unavailable")
         files = {snapshot["state"][p]: snapshot["state"][h] for p, h in (
             ("deployed_daemon_path", "deployed_daemon_sha256"), ("deployed_il_path", "deployed_il_sha256"),

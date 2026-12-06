@@ -294,7 +294,7 @@ class RecoveryEngine:
                     if not getattr(self.backend, "transport_available", lambda: True)():
                         self._authorize("connect", snapshot, self.policy())
                         self.backend.connect(remaining())
-                    self.backend.health(expected)
+                    self.backend.health(dict(expected, terminal_request=request))
                     remaining()
                     self._authorize(proof_action, snapshot, self.policy())
                     record.update(recovery_state="recovered", transport_available=True, admission_allowed=True,
@@ -364,6 +364,8 @@ class RecoveryEngine:
         self._authorize(action, snapshot, self.policy())
         if not snapshot.get("idle") or not snapshot.get("identity_verified"):
             raise RecoveryRefused("lifecycle-requires-verified-idle-session")
+        if snapshot.get("authorization_clock_aligned") is not True:
+            raise RecoveryRefused("authorization-clock-skew")
         if action == "daemon_relaunch" and snapshot.get("daemon_alive"):
             raise RecoveryRefused("old-daemon-still-alive")
         failures = self.store.read("failures.json", [])
@@ -404,12 +406,18 @@ class RecoveryEngine:
                                 raise RecoveryRefused("original-proof-changed-after-relaunch")
                         record.update(original_request_id=request_id, original_completion="timed_out_unknown",
                                       workflow_resume_allowed=False)
-                        record["archive_path"] = self.store.archive(raw, record)
-                        record["quarantine_cleared"] = True
                     if current.get("policy_id") == pending["policy_id"] and current.get("active"):
                         current["identity"] = result["identity"]
                         self.backend.authorize(current)
                         self.store.write("policy.json", current)
+                    if pending.get("proof_action"):
+                        # A failed grant transfer must leave the original available for a later observation.
+                        remaining()
+                        current = self.policy()
+                        self._authorize(pending["proof_action"], result if current.get("identity") == result["identity"]
+                                        else pending["expected"], current)
+                        record["archive_path"] = self.store.archive(raw, record)
+                        record["quarantine_cleared"] = True
                     self.backend.release(pending)
                     self.store.write("pending.json", None)
                     return record

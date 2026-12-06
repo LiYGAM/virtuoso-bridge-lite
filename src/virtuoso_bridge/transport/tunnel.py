@@ -71,6 +71,12 @@ def _strict_json_loads(raw: str) -> Any:
     validate(payload)
     return payload
 
+def heartbeat_is_fresh(ledger: dict[str, Any] | None, *, elapsed: float = 0.0) -> bool:
+    """Use the age observed by the ledger reader, in the daemon's clock domain."""
+    age = (ledger or {}).get("heartbeat_age_seconds")
+    return type(age) in (int, float) and elapsed >= 0.0 and -1.0 <= age <= 5.0 - elapsed
+
+
 _TUNNEL_STARTUP_SETTLE_SECONDS = 1.0
 
 # ``.cdsinit`` is user-authored configuration.  Keep the bridge's managed
@@ -2262,9 +2268,11 @@ class SSHClient:
         path = str(state.get("request_state_path") or "")
         if not path:
             return None
+        transit_bound = 0.0
         if state.get("mode") == "local":
             try:
                 payload = _strict_json_loads(Path(path).read_text(encoding="utf-8"))
+                observed_at = time.time()
             except (OSError, ValueError, json.JSONDecodeError):
                 return None
         else:
@@ -2274,31 +2282,50 @@ class SSHClient:
                 create_auth_token=False,
             )
             try:
-                result = client._require_runner().run_command(
-                    f"cat -- {shlex.quote(path)}",
-                    timeout=timeout,
-                )
-                # A different local account may have staged a new setup while
-                # the existing daemon still writes beside the previous setup.
-                # Only try the recorded predecessor, never scan other clients.
+                paths = [path]
                 previous = str(state.get("previous_setup_path") or "")
-                if result.returncode != 0 and previous:
+                if previous:
                     previous_path = previous.rsplit("/", 1)[0] + "/request-status.json"
                     if previous_path != path:
-                        result = client._require_runner().run_command(
-                            f"cat -- {shlex.quote(previous_path)}", timeout=timeout,
-                        )
-                        if result.returncode == 0:
-                            path = previous_path
-                if result.returncode != 0:
+                        paths.append(previous_path)
+                runner = client._require_runner()
+                budget = _TimeoutBudget.start(timeout, 10.0)
+                for path in paths:
+                    # Read the timestamp after cat, on the daemon host, in the same round trip.
+                    command = (f"cat -- {shlex.quote(path)} && printf '\\n' && "
+                               "{ LC_ALL=C date +%s.%N || LC_ALL=C date +%s || echo unavailable; }")
+                    started = time.monotonic()
+                    result = runner.run_command(command, timeout=budget.remaining("read ledger"))
+                    if result.returncode == 0:
+                        break
+                else:
                     return None
-                payload = _strict_json_loads(result.stdout)
+                raw, _, stamp = result.stdout.rstrip("\r\n").rpartition("\n")
+                payload = _strict_json_loads(raw)
+                transit_bound = time.monotonic() - started
+                # Older date implementations expose only whole seconds. Bound the
+                # missing fraction without accepting a future or stale heartbeat.
+                if stamp.endswith((".N", ".%N")):
+                    stamp = stamp.split(".", 1)[0]
+                if stamp.isdecimal():
+                    transit_bound += 1.0
+                try:
+                    observed_at = float(stamp)
+                except ValueError:
+                    observed_at = None
             except (OSError, ValueError, json.JSONDecodeError):
                 return None
             finally:
                 client.close()
         if not isinstance(payload, dict):
             return None
+        heartbeat = payload.get("heartbeat_at_epoch")
+        # Always overwrite a stored age: only this read can certify freshness.
+        age = None
+        if (observed_at is not None and math.isfinite(observed_at) and observed_at > 0
+                and type(heartbeat) in (int, float) and 0 < heartbeat <= observed_at + 1.0):
+            age = observed_at - heartbeat + transit_bound
+        payload["heartbeat_age_seconds"] = age
         payload["ledger_source_path"] = path
         requests = payload.get("requests", [])
         if not isinstance(requests, list) or any(
@@ -2322,6 +2349,7 @@ class SSHClient:
                     "capabilities",
                     "daemon_started_at_epoch",
                     "heartbeat_at_epoch",
+                    "heartbeat_age_seconds",
                     "active_request_id",
                     "exclusive_request_id",
                     "exclusive_request_generation",
@@ -2343,6 +2371,7 @@ class SSHClient:
             "capabilities",
             "daemon_started_at_epoch",
             "heartbeat_at_epoch",
+            "heartbeat_age_seconds",
             "active_request_id",
             "exclusive_request_id",
             "exclusive_request_generation",
@@ -2563,6 +2592,7 @@ class SSHClient:
         selected_name = str(state.get("daemon_filename") or "")
         local_daemon_sha256 = source_variants.get(selected_name)
         running = cls.read_request_status(profile, timeout=timeout)
+        received_at = time.monotonic()
         running_sha256 = (
             str(running.get("daemon_build_sha256") or "") if running else ""
         )
@@ -2646,12 +2676,11 @@ class SSHClient:
                     actual_digest_error = str(exc)
                 finally:
                     client.close()
-        heartbeat_value = running.get("heartbeat_at_epoch") if running else None
-        heartbeat_age_seconds: float | None = None
-        try:
-            heartbeat_age_seconds = max(0.0, time.time() - float(heartbeat_value))
-        except (TypeError, ValueError):
-            pass
+        since_read = time.monotonic() - received_at
+        heartbeat_age_seconds = running.get("heartbeat_age_seconds") if running else None
+        if heartbeat_age_seconds is not None:
+            # Identity and digest probes may have taken time since the ledger read.
+            heartbeat_age_seconds += since_read
         return {
             "schema_version": 1,
             "profile": profile,
@@ -2691,9 +2720,7 @@ class SSHClient:
             ),
             "deployed_matches_running": deployed_matches_running,
             "running_available": running is not None,
-            "running_heartbeat_fresh": bool(
-                heartbeat_age_seconds is not None and heartbeat_age_seconds <= 5.0
-            ),
+            "running_heartbeat_fresh": heartbeat_is_fresh(running, elapsed=since_read),
             "staged_update_pending": bool(
                 state.get("deployed_daemon_sha256")
                 and (not deployed_matches_running

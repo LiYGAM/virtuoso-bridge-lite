@@ -16,7 +16,7 @@ class Backend:
     def __init__(self):
         self.calls = []
         self.data = {"identity": {"epoch": "old", "ciw_pid": 3}, "deployment": {"deployment_id": "fixed"},
-                     "identity_verified": True, "idle": True, "relaunch_supported": True,
+                     "identity_verified": True, "idle": True, "relaunch_supported": True, "authorization_clock_aligned": True,
                      "daemon_alive": True, "heartbeat_fresh": True, "transport_available": True}
         self.request = _proven_terminal_request("original")
         self.ledger_result = {"daemon_epoch": "epoch-proof", "daemon_build_sha256": "b" * 64,
@@ -78,6 +78,91 @@ def quarantine(store, *, operation="read_only", expired=False):
 def make_readonly(backend):
     backend.request["operation_class"] = "read_only"
     backend.request["terminal_proof"]["operation_class"] = "read_only"
+
+
+@pytest.mark.parametrize("inspection_delay", [0, 6])
+def test_skew_does_not_invalidate_identity_but_blocks_absolute_expiry(monkeypatch, tmp_path, inspection_delay):
+    from virtuoso_bridge import recovery_backend as adapter
+
+    backend = object.__new__(adapter.BridgeRecoveryBackend)
+    backend.profile = "v231"
+    backend.ssh = SimpleNamespace(gui_host="guest", daemon_host="guest")
+    state = dict(deployment_id="deploy", deployed_daemon_sha256="daemon", deployed_il_sha256="il")
+    ledger = dict(daemon_epoch="e", daemon_pid=3, daemon_build_sha256="daemon", requests=[], queue_depth=0,
+                  heartbeat_at_epoch=time.time() - 7.7, heartbeat_age_seconds=0.4)
+    banner = dict(identity_complete="1", profile="v231", epoch="e", pid="3", deployment_id="deploy", il_sha256="il")
+    probe = dict(identity=banner, ciw=dict(alive=True, known=True, start_ticks=5, boot_id="boot", display=":1"),
+                 now=time.time() - 7.7)
+    monkeypatch.setattr(adapter.SSHClient, "staged_profile_config_matches_current", lambda profile: True)
+    monkeypatch.setattr(adapter.SSHClient, "read_state", lambda profile: state)
+    elapsed = [0.0]
+    monkeypatch.setattr(adapter, "time", SimpleNamespace(time=time.time, monotonic=lambda: elapsed[0]))
+
+    def check_transport(profile):
+        elapsed[0] += inspection_delay
+        return True
+
+    monkeypatch.setattr(adapter.SSHClient, "is_running", check_transport)
+    monkeypatch.setattr(adapter, "state_dir", lambda: tmp_path)
+    backend.ledger = lambda: ledger
+    controls = {"inspect": probe, "daemon-process": dict(known=True, alive=True)}
+    backend._control = lambda action, **kwargs: controls[action]
+
+    snapshot = backend.snapshot()
+    assert snapshot["heartbeat_fresh"] is (inspection_delay == 0)
+    assert snapshot["idle"] and snapshot["identity_verified"]
+    assert not snapshot["authorization_clock_aligned"]
+    with pytest.raises(RecoveryRefused, match="authorization-clock-skew"):
+        backend.authorize({"identity": snapshot["identity"]})
+    with pytest.raises(RecoveryRefused, match="authorization-clock-skew"):
+        backend.lifecycle("daemon_restart", {"expected": snapshot}, {}, 2)
+
+
+@pytest.mark.parametrize("change", ["refresh", "proof", "epoch", "stalled", "missing", "future"])
+def test_health_wait_only_refreshes_the_certified_idle_ledger(monkeypatch, change):
+    from virtuoso_bridge.recovery_backend import BridgeRecoveryBackend
+
+    terminal = _proven_terminal_request("original")
+    expected = {"daemon_epoch": "epoch-proof", "daemon_build_sha256": "b" * 64, "terminal_request": terminal}
+    clock = [1000.0]
+    reads = []
+
+    def ledger():
+        row = copy.deepcopy(terminal)
+        guest_now = clock[0] - 7
+        sample = dict(daemon_epoch=expected["daemon_epoch"], daemon_build_sha256=expected["daemon_build_sha256"],
+                      requests=[row], queue_depth=0, heartbeat_at_epoch=guest_now - 50, heartbeat_age_seconds=50)
+        if reads:
+            if change != "stalled":
+                sample.update(heartbeat_at_epoch=guest_now, heartbeat_age_seconds=0)
+            if change == "proof":
+                row["terminal_proof"]["response_size_bytes"] += 1
+            if change == "epoch":
+                sample["daemon_epoch"] = "replacement"
+        if change == "missing":
+            sample.pop("heartbeat_at_epoch")
+            sample["heartbeat_age_seconds"] = None
+        if change == "future":
+            sample.update(heartbeat_at_epoch=guest_now + 20, heartbeat_age_seconds=None)
+        reads.append(sample)
+        return sample
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr("virtuoso_bridge.recovery_backend.time", SimpleNamespace(
+        time=lambda: clock[0], monotonic=lambda: clock[0], sleep=advance))
+    backend = SimpleNamespace(budget=lambda: 0.5, ledger=ledger)
+    if change == "refresh":
+        BridgeRecoveryBackend._wait_for_health_ledger(backend, expected)
+        assert len(reads) == 2
+    else:
+        reason = {"stalled": "recovery-budget-exhausted", "proof": "terminal-proof-not-stable"}.get(
+            change, "fresh-idle-daemon-identity-required")
+        with pytest.raises(RecoveryRefused, match=reason):
+            BridgeRecoveryBackend._wait_for_health_ledger(backend, expected)
+        if change in ("missing", "future"):
+            assert len(reads) == 1
 
 
 def test_default_proof_recovery_archives_and_preserves_original(subject):
@@ -210,7 +295,7 @@ def test_stale_intent_can_be_verified_without_replay(subject, recovery_clock):
     assert backend.calls.count("daemon_restart") == 1
 
 
-@pytest.mark.parametrize("fault", ["busy", "alive", "quarantine", "limit"])
+@pytest.mark.parametrize("fault", ["busy", "alive", "quarantine", "limit", "clock"])
 def test_no_lifecycle_when_guards_fail(subject, fault):
     engine, store, backend = subject
     engine.grant(["daemon_relaunch"], "fixture")
@@ -219,7 +304,12 @@ def test_no_lifecycle_when_guards_fail(subject, fault):
     if fault == "alive": backend.data["daemon_alive"] = True
     if fault == "quarantine": quarantine(store)
     if fault == "limit": store.write("failures.json", [time.time(), time.time()])
-    assert engine.run(timeout=1, action="daemon_relaunch")["recovery_state"] == "blocked"
+    if fault == "clock": backend.data["authorization_clock_aligned"] = False
+    result = engine.run(timeout=1, action="daemon_relaunch")
+    assert result["recovery_state"] == "blocked"
+    if fault == "clock":
+        assert result["stop_reason"] == "authorization-clock-skew"
+    assert store.read("pending.json") is None
     assert "daemon_relaunch" not in backend.calls
 
 
@@ -334,6 +424,31 @@ def test_proven_original_can_be_reconciled_after_authorized_relaunch(subject):
     assert result["original_completion"] == "timed_out_unknown" and not result["workflow_resume_allowed"]
     assert backend.calls.count("daemon_relaunch") == 1
     assert not store.quarantine_path.exists()
+
+
+def test_grant_transfer_failure_retains_proof_until_reobserved(subject):
+    engine, store, backend = subject
+    engine.grant(["proven_read_only", "daemon_relaunch"], "fixture")
+    _, raw = quarantine(store)
+    make_readonly(backend)
+    backend.data["daemon_alive"] = False
+    grant = engine.policy()
+    authorize = backend.authorize
+
+    def reject_transfer(policy):
+        assert policy["expires_at"] == grant["expires_at"]
+        raise RecoveryRefused("authorization-clock-skew")
+
+    backend.authorize = reject_transfer
+    first = engine.run(timeout=1)
+    assert first["recovery_state"] == "unknown" and first["stop_reason"] == "authorization-clock-skew"
+    assert store.quarantine_path.read_bytes() == raw and store.read("pending.json")
+    assert engine.policy()["identity"] == grant["identity"]
+    backend.authorize = authorize
+    final = engine.run(timeout=1)
+    assert final["quarantine_cleared"] and not store.read("pending.json")
+    assert engine.policy()["expires_at"] == grant["expires_at"]
+    assert backend.calls.count("daemon_relaunch") == 1
 
 
 @pytest.mark.parametrize("missing", ["id", "epoch", "reason", "ack"])

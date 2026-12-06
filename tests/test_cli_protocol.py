@@ -164,6 +164,7 @@ def test_request_reconcile_requires_two_identical_complete_terminal_proofs(
             "daemon_epoch": _EXPECTED_EPOCH,
             "daemon_build_sha256": _EXPECTED_BUILD,
             "heartbeat_at_epoch": 123.5,
+            "heartbeat_age_seconds": 0.2 * calls,
             "request": _proven_terminal_request(request_id),
         }
 
@@ -175,6 +176,7 @@ def test_request_reconcile_requires_two_identical_complete_terminal_proofs(
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert calls == 2
+    assert payload["heartbeat_age_seconds"] == payload["reconciliation"]["heartbeat_age_seconds"] == 0.4
     assert payload["reconciliation"]["outcome"] == "known_terminal"
     assert payload["reconciliation"]["stable_reads"] == 2
     assert payload["reconciliation"]["safe_to_clear_quarantine"] is True

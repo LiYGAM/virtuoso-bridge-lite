@@ -128,17 +128,18 @@ def test_connect_preserves_deployment_and_refuses_concurrent_state_change(monkey
         assert saved[0]['port'] == 11 and saved[0]['tunnel_pid'] == 99
 
 
-@pytest.mark.parametrize('fault', [None, 'busy', 'epoch', 'identity', 'stale', 'pid', 'queue_type'])
+@pytest.mark.parametrize('fault', [None, 'busy', 'epoch', 'identity', 'stale', 'missing_age', 'pid', 'queue_type'])
 def test_session_status_is_pinned_idle_and_read_only(monkeypatch, capsys, fault):
     ledger = dict(requests=[], queue_depth=0, active_request_id=None,
                   daemon_epoch='new', daemon_build_sha256='b' * 64, daemon_pid=123,
-                  heartbeat_at_epoch=time.time())
+                  heartbeat_at_epoch=time.time() - 7.7, heartbeat_age_seconds=0.2)
     deployment = dict(running_daemon_epoch='new', running_identity_verified=True,
                       running_heartbeat_fresh=True, running_daemon_sha256='b' * 64)
     if fault == 'busy': ledger['active_request_id'] = 'other'
     if fault == 'epoch': ledger['daemon_epoch'] = 'other'
     if fault == 'identity': deployment['running_identity_verified'] = False
-    if fault == 'stale': ledger['heartbeat_at_epoch'] = 0
+    if fault == 'stale': ledger['heartbeat_age_seconds'] = 15.0
+    if fault == 'missing_age': del ledger['heartbeat_age_seconds']
     if fault == 'pid': ledger['daemon_pid'] = None
     if fault == 'queue_type': ledger['queue_depth'] = 0.5
     monkeypatch.setattr(cli, '_load_cli_env', lambda: None)

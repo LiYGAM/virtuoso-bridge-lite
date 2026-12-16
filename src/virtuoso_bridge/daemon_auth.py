@@ -83,6 +83,29 @@ class DaemonTokenError(RuntimeError):
     explicitly opted into (see ``UNAUTH_OPTIN_ENV``)."""
 
 
+# These identities must stay protected even when the profile's .env is lost.
+PROJECT_PORTS = {
+    "centos7_v231_tsmc28": 65310, "centos7_v231_smic12nm": 65320,
+    "rhel9_v261_tsmc28": 65330, "rhel9_v261_tsmc65": 65340,
+    "rhel9_v261_smic12nm": 65350, "rhel9_v261_umc180": 65360,
+}
+
+
+def project_profile(profile: str | None) -> bool:
+    if not profile or profile.strip().lower() not in PROJECT_PORTS:
+        return False
+    if (profile not in PROJECT_PORTS or os.getenv(f"VB_PROFILE_SIGNING_{profile}") != "1"
+            or allow_unauthenticated()):
+        raise DaemonTokenError("Project requires an exact profile and explicit private signing")
+    return True
+
+
+def project_directory(profile: str) -> str:
+    if not project_profile(profile):
+        raise DaemonTokenError("Invalid project profile")
+    return f"/home/userone/.virtuoso-bridge/{profile}/deployment"
+
+
 def allow_unauthenticated() -> bool:
     """True only when the insecure legacy mode was explicitly opted into."""
     return os.environ.get(UNAUTH_OPTIN_ENV, "").strip().lower() in _TRUTHY

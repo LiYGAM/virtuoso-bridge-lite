@@ -8,6 +8,7 @@ import json
 import threading
 import time
 import errno
+import stat
 import hashlib
 import hmac
 import hmac as _hmac
@@ -170,7 +171,38 @@ def _load_or_create_token():
     return token
 
 
-BRIDGE_TOKEN = _load_or_create_token()
+# The deployed daemon runs standalone, without the client package.
+_PROJECT_PORTS = {
+    "centos7_v231_tsmc28": 65310, "centos7_v231_smic12nm": 65320,
+    "rhel9_v261_tsmc28": 65330, "rhel9_v261_tsmc65": 65340,
+    "rhel9_v261_smic12nm": 65350, "rhel9_v261_umc180": 65360,
+}
+
+
+def _project_key():
+    profile = os.environ.get("VIRTUOSO_BRIDGE_PROFILE", "")
+    root = "/home/userone/.virtuoso-bridge"
+    private = os.path.join(root, PROFILE)
+    work = os.path.join(private, "deployment")
+    key = os.path.join(private, "bridge_token")
+    if (profile != PROFILE or _PROJECT_PORTS.get(PROFILE) != PORT or HOST != "127.0.0.1"
+            or _opted_out_of_auth() or os.getenv("RB_PROFILE") != PROFILE
+            or os.environ.get(TOKEN_PATH_ENV) != key
+            or AUTH_TOKEN_FILE != os.path.join(work, "auth.token")
+            or REQUEST_STATE_FILE != os.path.join(work, "request-status.json")):
+        raise SystemExit("Invalid project signing configuration")
+    for path in (root, private, work, key, AUTH_TOKEN_FILE):
+        info = os.lstat(path)
+        directory = path in (root, private, work)
+        if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != (0o700 if directory else 0o600)
+                or (not stat.S_ISDIR(info.st_mode) if directory else
+                    not stat.S_ISREG(info.st_mode) or info.st_nlink != 1)):
+            raise SystemExit("Unsafe private project file")
+    with open(key, "r") as handle:
+        token = handle.read().rstrip("\n")
+    if not _is_hex_token(token, 64, 64):
+        raise SystemExit("Invalid project signing key")
+    return token.lower()
 
 # Server-side replay protection: nonce -> expiry.  Requests are served
 # serially (single accept loop), so a plain dict is safe.
@@ -267,6 +299,8 @@ def _auth_error(request_data, kind):
             expected = _mac_hex("vb3-request", canonical)
         ttl = timeout
     if not _hmac.compare_digest(expected, str(mac).lower()):
+        if PROJECT:
+            return "AuthError: check project identity and pending requests"
         return (
             "AuthError: bridge token mismatch - the daemon on this port "
             "belongs to a different user (or the token was rotated); run "
@@ -296,6 +330,7 @@ def _capabilities_body():
             "auth": "on" if BRIDGE_TOKEN else "off",
             "daemon": "ramic-bridge",
             "virtuoso_pid": virtuoso_pid,
+            **({"profile": PROFILE} if PROJECT else {}),
             "bridge_protocol_versions": list(PROTOCOL_VERSIONS),
         }
     )
@@ -359,6 +394,9 @@ def _read_secret(path):
         return ""
 
 
+PROJECT = any(name.strip().lower() in _PROJECT_PORTS for name in
+              (PROFILE, os.getenv("VIRTUOSO_BRIDGE_PROFILE", ""), os.getenv("RB_PROFILE", "")))
+BRIDGE_TOKEN = _project_key() if PROJECT else _load_or_create_token()
 AUTH_TOKEN = _read_secret(AUTH_TOKEN_FILE)
 DAEMON_EPOCH = uuid.uuid4().hex
 DAEMON_STARTED_AT_EPOCH = time.time()
@@ -853,6 +891,15 @@ def _record_duplicate(request_id, replayed):
 
 # Get Virtuoso's PID (grandparent: virtuoso -> sh -> this daemon)
 def _resolve_virtuoso_pid():
+    if PROJECT:
+        pid = int(os.environ["VIRTUOSO_BRIDGE_PID"])
+        ancestor = os.getppid()
+        for _ in range(8):
+            if ancestor == pid and os.readlink("/proc/%d/exe" % pid).endswith("/virtuoso"):
+                return pid, "verified-launcher"
+            with open("/proc/%d/stat" % ancestor) as handle:
+                ancestor = int(handle.read().rsplit(")", 1)[1].split()[1])
+        raise SystemExit("Project CIW ancestry mismatch")
     try:
         import psutil
 
@@ -1123,6 +1170,8 @@ def _authenticate_connection(conn, request):
     """Authenticate before admission; hello never touches the CIW or ledger."""
     if not isinstance(request, dict):
         raise RequestProtocolError("REQUEST_OBJECT_REQUIRED")
+    if PROJECT and (not BRIDGE_TOKEN or not _hmac.compare_digest(_project_key(), BRIDGE_TOKEN)):
+        raise RequestProtocolError("PROJECT_KEY_CHANGED")
     if request.get("op") == "hello":
         error = _auth_error(request, "hello")
         if error:
@@ -1133,6 +1182,11 @@ def _authenticate_connection(conn, request):
         return conn, request, True
     # A supplied fork token explicitly selects the existing authenticated v3
     # protocol. Never allow an omitted/mismatched token to downgrade signed auth.
+    if PROJECT and (not BRIDGE_TOKEN or "auth_token" in request
+                    or request.get("protocol_version") != 3 or not request.get("frame_mac")
+                    or request.get("profile") != PROFILE or request.get("virtuoso_pid") != virtuoso_pid):
+        _safe_sendall(conn, b"\x15AuthError: signed project frame required")
+        return conn, request, True
     if AUTH_TOKEN and request.get("auth_token"):
         return conn, request, False
     error = _auth_error(request, "req")

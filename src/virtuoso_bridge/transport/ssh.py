@@ -6,7 +6,9 @@ import atexit
 import base64
 import binascii
 import hashlib
+import json
 import logging
+import math
 import os
 import queue
 import shutil
@@ -39,6 +41,41 @@ from virtuoso_bridge.transport.transfer import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Keep the same process handle open across the CIM and TCP checks and the stop.
+# The saved timestamp bounds the creation time even for older state without a birth ID.
+_STOP_PROJECT_FORWARD = r"""
+$ErrorActionPreference = 'Stop'
+$want = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$process = Get-Process -Id $want.pid -ErrorAction Stop
+try {
+    $handle = $process.Handle
+    $born = ([DateTimeOffset]$process.StartTime).ToUnixTimeMilliseconds() / 1000.0
+    $row = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $want.pid) -ErrorAction Stop
+    if (-not $handle -or $process.HasExited -or $born -le 0 -or $born -gt $want.saved -or
+        $row.ProcessId -ne $want.pid -or $row.Name -ine 'ssh.exe' -or
+        $row.ExecutablePath -ine $want.exe -or $row.CommandLine -cne $want.command) {
+        throw 'Forward process mismatch'
+    }
+    $listeners = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object LocalPort -eq $want.port)
+    if (-not $listeners.Count -or '127.0.0.1' -notin $listeners.LocalAddress) { throw 'No IPv4 listener' }
+    foreach ($socket in $listeners) {
+        if ($socket.OwningProcess -ne $want.pid -or $socket.LocalAddress -notin @('127.0.0.1','::1')) {
+            throw 'Listener mismatch'
+        }
+    }
+    if ($process.HasExited) { throw 'Process changed' }
+    $process.Kill()
+    if (-not $process.WaitForExit(5000) -or -not $process.HasExited) { throw 'Exit unconfirmed' }
+    if (Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object LocalPort -eq $want.port) {
+        throw 'Port still occupied'
+    }
+    'stopped'
+} finally {
+    $process.Dispose()
+}
+"""
+
 
 def _setup_command_log() -> None:
     """Add a file handler to the package root logger."""
@@ -499,27 +536,7 @@ class SSHRunner:
         if remote_port is None:
             remote_port = port
 
-        cmd: list[str] = [self._ssh_cmd]
-        # A long-lived forward must own its own ssh process.  Attaching it to
-        # a command-session ControlMaster makes the local listener disappear
-        # when that master is retired (observed with macOS + ProxyJump after a
-        # successful initial health check).  Explicit ``none`` also overrides
-        # multiplexing enabled in ~/.ssh/config.
-        cmd += self._common_ssh_options(control_master=False)
-        cmd += [
-            "-o", "ControlMaster=no",
-            "-o", "ControlPath=none",
-            "-o", "ControlPersist=no",
-        ]
-        cmd += [
-            "-o", "ExitOnForwardFailure=yes",
-            "-N",
-            "-L", f"{port}:127.0.0.1:{remote_port}",
-        ]
-        if self._user:
-            cmd.append(f"{self._user}@{self._host}")
-        else:
-            cmd.append(self._host)
+        cmd = self._port_forward_command(port, remote_port)
 
         logger.info("Starting SSH tunnel: %s", " ".join(cmd))
         if self._verbose:
@@ -627,6 +644,54 @@ class SSHRunner:
         self._tunnel_proc = proc
         self._tunnel_pid = proc.pid
         return proc  # running
+
+    def _port_forward_command(self, port: int, remote_port: int) -> list[str]:
+        cmd: list[str] = [self._ssh_cmd]
+        # A long-lived forward must own its own ssh process.  Attaching it to
+        # a command-session ControlMaster makes the local listener disappear
+        # when that master is retired (observed with macOS + ProxyJump after a
+        # successful initial health check).  Explicit ``none`` also overrides
+        # multiplexing enabled in ~/.ssh/config.
+        cmd += self._common_ssh_options(control_master=False)
+        cmd += [
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+            "-o", "ControlPersist=no",
+        ]
+        cmd += [
+            "-o", "ExitOnForwardFailure=yes",
+            "-N",
+            "-L", f"{port}:127.0.0.1:{remote_port}",
+        ]
+        if self._user:
+            cmd.append(f"{self._user}@{self._host}")
+        else:
+            cmd.append(self._host)
+
+        return cmd
+
+    def stop_project_forward(self, pid: int, port: int, remote_port: int, saved_at: float) -> None:
+        """Stop only the exact Windows SSH forward we staged, via a pinned process handle."""
+        if (os.name != "nt" or type(pid) is not int or pid <= 0
+                or type(saved_at) not in (int, float) or not math.isfinite(saved_at)
+                or not 0 < saved_at <= time.time() or self._tunnel_pid not in (None, pid)):
+            raise RuntimeError("Missing or stale Windows SSH forward identity")
+        command = self._port_forward_command(port, remote_port)
+        exe = shutil.which(command[0])
+        if not exe or Path(exe).name.lower() != "ssh.exe":
+            raise RuntimeError("Cannot resolve the expected SSH executable")
+        request = dict(pid=pid, port=port, saved=saved_at, exe=exe,
+                       command=subprocess.list2cmdline(command))
+        result = subprocess.run(
+            ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _STOP_PROJECT_FORWARD],
+            input=json.dumps(request), text=True, capture_output=True, timeout=20,
+            **_windows_no_window_kwargs(),
+        )
+        if result.returncode or result.stdout.strip() != "stopped":
+            raise RuntimeError("SSH process, listener ownership or exit unverified. State retained.")
+        self._tunnel_proc = None
+        self._tunnel_pid = None
+        self._tunnel_using_external = False
 
     def stop_port_forward(self) -> None:
         """Stop the standalone port-forwarding process by PID."""

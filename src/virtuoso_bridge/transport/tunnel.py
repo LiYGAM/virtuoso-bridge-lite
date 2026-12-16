@@ -593,6 +593,10 @@ def resolve_auth_token(profile: str | None = None, *, create: bool = False) -> s
     """Resolve the per-profile daemon token without exposing it in evidence."""
     load_vb_env()
     suffix = f"_{profile}" if profile else ""
+    if daemon_auth.project_profile(profile):
+        if os.getenv(f"VB_AUTH_TOKEN{suffix}") or os.getenv("VB_AUTH_TOKEN"):
+            raise daemon_auth.DaemonTokenError("Project forbids credential overrides")
+        return _read_auth_token_file(_auth_token_file(profile))
     for key in (f"VB_AUTH_TOKEN{suffix}", "VB_AUTH_TOKEN"):
         value = os.getenv(key, "").strip()
         if value:
@@ -737,6 +741,56 @@ def _update_env_file(key: str, value: str) -> bool:
             return True
         return False
     return False
+
+
+def _profile_signing_enabled(profile: str | None) -> bool:
+    """Opt in only named remote profiles, never a process-wide fallback."""
+    if not profile:
+        return False
+    if daemon_auth.project_profile(profile):
+        return True
+    setting = os.getenv(f"VB_PROFILE_SIGNING_{profile}")
+    if setting is None:
+        return False
+    if setting != "1" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", profile):
+        raise daemon_auth.DaemonTokenError("Invalid remote profile signing configuration")
+    return True
+
+
+def _read_profile_signing_token(
+    client: SSHClient, profile: str | None, *, timeout: float,
+) -> str:
+    """Read a pre-provisioned key. Never create one or select another protocol."""
+    if (
+        not _profile_signing_enabled(profile)
+        or client._profile != profile
+        or client.ssh_runner is None
+    ):
+        raise daemon_auth.DaemonTokenError("Remote signing profile mismatch")
+    # The directory name is a validated path component. Neither the client
+    # environment nor the state file may supply arbitrary remote filenames.
+    command = (
+        f'(d="$HOME/.virtuoso-bridge/{profile}"; f="$d/bridge_token"; '
+        'u=$(id -u) && '
+        'for p in "$HOME/.virtuoso-bridge" "$d"; do '
+        '[ -d "$p" ] && [ ! -L "$p" ] && '
+        '[ "$(stat -c %u:%a "$p")" = "$u:700" ] || exit 1; done && '
+        '[ -f "$f" ] && [ ! -L "$f" ] && '
+        '[ "$(stat -c %u:%a:%h "$f")" = "$u:600:1" ] && '
+        'cat "$f")'
+    )
+    try:
+        result = client.ssh_runner.run_command(
+            command, timeout=timeout, retry_transport_errors=False,
+        )
+        token = (result.stdout or "").rstrip("\r\n")
+        if (result.returncode == 0 and daemon_auth.is_valid_token(token)
+                and (not daemon_auth.project_profile(profile) or len(token) == 64)):
+            return token.lower()
+    except Exception:
+        # Transport exception details may include output from the remote read.
+        pass
+    raise daemon_auth.DaemonTokenError("Private remote profile signing key unavailable")
 
 
 def _profiled_bridge_leaf(profile: str | None) -> str:
@@ -967,6 +1021,14 @@ class SSHClient:
             if allow_remote_bind is None
             else bool(allow_remote_bind)
         )
+        if daemon_auth.project_profile(profile):
+            host = os.getenv(f"VB_REMOTE_HOST{suffix}")
+            if (not host or _is_localhost(host) or remote_user != "userone"
+                    or any(role != host for role in (roles.gui_host, roles.daemon_host, roles.deploy_host))
+                    or effective_allow_remote_bind or remote_bind_allowed(profile)
+                    or port != daemon_auth.PROJECT_PORTS[profile] or local_port != port + 2
+                    or os.getenv(f"VB_DISPLAY{suffix}") not in (":1", ":1.0")):
+                raise daemon_auth.DaemonTokenError("Project requires its fixed SSH endpoint and DISPLAY")
         if local_port is None:
             # Preserve a previously auto-switched local port only when the
             # saved tunnel identity still matches every connection endpoint.
@@ -1183,13 +1245,31 @@ class SSHClient:
         _budget: _TimeoutBudget | None = None,
     ) -> None:
         """Upload daemon files and generate virtuoso_setup.il on the remote host."""
+        project = daemon_auth.project_profile(self._profile)
         if self._remote_setup_done:
-            return
+            if not project:
+                return
+            valid, reason = self.verify_staged_files(self._profile, self.read_state(self._profile) or {})
+            if valid:
+                return
+            if not reason.startswith("missing "):
+                raise RuntimeError(f"Project deployment check failed: {reason}")
 
         runner = self._require_deployment_runner()
         daemon_runner = self._require_runner()
         budget = _budget or _TimeoutBudget.start(timeout, self._timeout)
-        self._deconflict_remote_port(daemon_runner, _budget=budget)
+        if project:
+            self.ensure_daemon_token(timeout=budget.remaining("private signing"))
+            result = daemon_runner.run_command(
+                f"s=$(/usr/sbin/ss -ltn) || exit 1; "
+                f"""echo "$s" | awk '$4 ~ /:{self._port}$/ {{exit 1}}' && echo FREE""",
+                timeout=budget.remaining("project port check"),
+                retry_transport_errors=False,
+            )
+            if result.returncode or result.stdout.strip().splitlines()[-1:] != ["FREE"]:
+                raise RuntimeError("Check project identity and pending requests before staging on an idle port")
+        else:
+            self._deconflict_remote_port(daemon_runner, _budget=budget)
         try:
             python_cmd, python_major, python_minor = self._detect_remote_python(
                 _budget=budget
@@ -1217,11 +1297,16 @@ class SSHClient:
             configured_user=self._remote_user,
             runner=runner,
         )
-        self._remote_work_dir = default_virtuoso_bridge_dir(
-            remote_username,
-            _profiled_bridge_leaf(self._profile),
-            resolve_client_id(self._profile),
-        )
+        if project:
+            if python_major != 3 or remote_username != "userone" or self._allow_remote_bind:
+                raise RuntimeError("Project requires Python 3 and loopback-only private deployment")
+            self._remote_work_dir = daemon_auth.project_directory(self._profile)
+        else:
+            self._remote_work_dir = default_virtuoso_bridge_dir(
+                remote_username,
+                _profiled_bridge_leaf(self._profile),
+                resolve_client_id(self._profile),
+            )
 
         daemon_stem, daemon_suffix = os.path.splitext(daemon_filename)
         remote_daemon = (
@@ -1233,6 +1318,25 @@ class SSHClient:
         remote_token = f"{self._remote_work_dir}/auth.token"
         remote_request_state = f"{self._remote_work_dir}/request-status.json"
         remote_identity = f"{self._remote_work_dir}/daemon_identity.txt"
+
+        if project:
+            paths = (remote_daemon, remote_il, remote_setup, remote_compat_setup,
+                     remote_token)
+            root = shlex.quote(self._remote_work_dir)
+            logs = "/home/userone/ic_work/" + self._profile.split("_")[-1] + "_work/work/logs"
+            check = runner.run_command(
+                f'l={shlex.quote(logs)}; [ -d "$l" ] && [ ! -L "$l" ] && flock -n "$l" true || exit 46; d={root}; '
+                'if [ -e "$d" ] || [ -L "$d" ]; then '
+                '[ "$(readlink -e "$d")" = "$d" ] && [ -d "$d" ] && '
+                '[ "$(stat -c %u:%a "$d")" = "$(id -u):700" ] || exit 44; fi; '
+                f'for f in {" ".join(map(shlex.quote, paths))}; do '
+                'if [ -e "$f" ] || [ -L "$f" ]; then '
+                '[ -f "$f" ] && [ ! -L "$f" ] && '
+                '[ "$(stat -c %u:%a:%h "$f")" = "$(id -u):600:1" ] || exit 45; fi; done',
+                timeout=budget.remaining("project file preflight"), retry_transport_errors=False,
+            )
+            if check.returncode:
+                raise RuntimeError("Project is in use or has unsafe files. Refusing to overwrite.")
 
         logger.info("Creating remote directory: %s", self._remote_work_dir)
         quoted_work_dir = shlex.quote(self._remote_work_dir)
@@ -1405,6 +1509,8 @@ class SSHClient:
 
     def ensure_local_setup(self) -> None:
         """Generate virtuoso_setup.il locally (no SSH needed)."""
+        if daemon_auth.project_profile(self._profile):
+            raise RuntimeError("Project requires SSH staging and its own ./start.sh")
         if self._remote_setup_done:
             return
 
@@ -1865,6 +1971,8 @@ class SSHClient:
         timeout: float | None = None,
     ) -> dict[str, Any]:
         """Install/update only this profile's managed .cdsinit block."""
+        if daemon_auth.project_profile(self._profile):
+            raise RuntimeError("Project requires SSH staging and its own ./start.sh")
         expected = expected_setup_path or self._compat_setup_path
         if not expected:
             raise RuntimeError("No compatible bridge setup path is staged")
@@ -1916,6 +2024,8 @@ class SSHClient:
         timeout: float | None = None,
     ) -> dict[str, Any]:
         """Remove only this profile's managed block, never touching CIW."""
+        if daemon_auth.project_profile(self._profile):
+            raise RuntimeError("Project requires SSH staging and its own ./start.sh")
         expected = self._compat_setup_path
         if _is_localhost(self._gui_host):
             path = _local_cdsinit_path(self._profile)
@@ -2024,7 +2134,7 @@ class SSHClient:
                 )
             return
 
-        max_attempts = 10
+        max_attempts = 1 if daemon_auth.project_profile(self._profile) else 10
         local_port = self._local_port
         for attempt in range(max_attempts):
             budget.remaining("start-ssh-tunnel")
@@ -2068,6 +2178,12 @@ class SSHClient:
     def connect(self, timeout: float = 15.0) -> dict[str, Any]:
         """Restore transport from saved deployment state without staging files."""
         state = self.read_state(self._profile)
+        if daemon_auth.project_profile(self._profile):
+            self.require_project_state(self._profile, state or {})
+            valid, reason = self.verify_staged_files(self._profile, state, timeout=timeout)
+            if not valid:
+                raise RuntimeError(f"Project deployment unavailable. Check identity and pending requests before staging. {reason}")
+            self.ensure_daemon_token(timeout=timeout)
         if not state or not self.staged_profile_config_matches_current(self._profile):
             raise RuntimeError("No matching prepared Bridge state; run explicit start first")
         if not self._auth_token:
@@ -2078,7 +2194,10 @@ class SSHClient:
             if self.read_state(self._profile) != state:
                 raise RuntimeError("Bridge state changed during connect; state was not overwritten")
             state["port"] = self._local_port
-            state["tunnel_pid"] = self._require_runner().tunnel_pid
+            tunnel_pid = self._require_runner().tunnel_pid
+            if daemon_auth.project_profile(self._profile) and state.get("tunnel_pid") != tunnel_pid:
+                state["started_at"] = time.time()
+            state["tunnel_pid"] = tunnel_pid
             state["profile_config"] = dict(state.get("profile_config") or {}, local_port=self._local_port)
             _atomic_write_json(_state_file(self._profile), state)
         return {"connected": True, "port": state.get("port"), "deployment_changed": False}
@@ -2086,6 +2205,8 @@ class SSHClient:
     def warm(self, timeout: int = 15) -> None:
         """Full startup: remote setup + persistent shell + tunnel."""
         budget = _TimeoutBudget.start(timeout, self._timeout)
+        if daemon_auth.project_profile(self._profile) and _is_localhost(self._remote_host):
+            raise RuntimeError("Project deployment requires SSH")
         if _is_localhost(self._remote_host):
             self.ensure_local_setup()
             self._daemon_endpoint_hostname = socket.gethostname()
@@ -2109,6 +2230,28 @@ class SSHClient:
 
     def stop(self) -> None:
         """Kill the tunnel and clean up."""
+        if daemon_auth.project_profile(self._profile):
+            state = self.read_state(self._profile) or {}
+            self.require_project_state(self._profile, state)
+            path = _state_file(self._profile)
+            # read_state may fall back to a legacy file. Never act on that fallback.
+            def same_primary_state() -> bool:
+                try:
+                    return (path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1
+                            and _strict_json_loads(path.read_text(encoding="utf-8")) == state)
+                except (OSError, ValueError):
+                    return False
+
+            if not self._saved_tunnel_identity_matches(state) or not same_primary_state():
+                raise RuntimeError("Project tunnel state is stale or ambiguous")
+            self._require_runner().stop_project_forward(
+                state.get("tunnel_pid"), self._local_port, self._port, state.get("started_at"),
+            )
+            self.close()
+            if not same_primary_state():
+                raise RuntimeError("Project state changed during stop. State retained.")
+            path.unlink()
+            return
         if _is_localhost(self._remote_host):
             # Local mode: no tunnel or SSH to tear down — just clear state
             sf = _state_file(self._profile)
@@ -2127,7 +2270,8 @@ class SSHClient:
 
         runner.stop_port_forward()
 
-        if not self._keep_remote_files and self._remote_setup_done and self._remote_work_dir:
+        if (not self._keep_remote_files and self._remote_setup_done and self._remote_work_dir
+                and not daemon_auth.project_profile(self._profile)):
             try:
                 deployment_runner = self._require_deployment_runner()
                 deployment_runner.run_command(f"rm -rf {shlex.quote(self._remote_work_dir)}")
@@ -2265,6 +2409,8 @@ class SSHClient:
         state = cls.read_state(profile)
         if not state:
             return None
+        if daemon_auth.project_profile(profile):
+            cls.require_project_state(profile, state)
         path = str(state.get("request_state_path") or "")
         if not path:
             return None
@@ -2284,7 +2430,7 @@ class SSHClient:
             try:
                 paths = [path]
                 previous = str(state.get("previous_setup_path") or "")
-                if previous:
+                if previous and not daemon_auth.project_profile(profile):
                     previous_path = previous.rsplit("/", 1)[0] + "/request-status.json"
                     if previous_path != path:
                         paths.append(previous_path)
@@ -2383,6 +2529,20 @@ class SSHClient:
         return filtered
 
     @classmethod
+    def require_project_state(cls, profile: str, state: dict[str, Any]) -> None:
+        root = daemon_auth.project_directory(profile)
+        if (state.get("profile") != profile or state.get("mode") != "remote"
+                or state.get("remote_host") != os.getenv(f"VB_REMOTE_HOST_{profile}")
+                or state.get("remote_port") != daemon_auth.PROJECT_PORTS[profile]
+                or state.get("port") != daemon_auth.PROJECT_PORTS[profile] + 2
+                or state.get("auth_enabled") is not True or state.get("bind_policy") != "loopback"
+                or state.get("compat_setup_path") != root + "/virtuoso_setup.il"
+                or state.get("request_state_path") != root + "/request-status.json"
+                or state.get("identity_path") != root + "/daemon_identity.txt"
+                or not cls.staged_profile_config_matches_current(profile)):
+            raise daemon_auth.DaemonTokenError("Project state or endpoint mismatch")
+
+    @classmethod
     def verify_staged_files(
         cls,
         profile: str | None,
@@ -2402,6 +2562,23 @@ class SSHClient:
                 state.get("deployed_setup_sha256") or ""
             ).lower(),
         }
+        if daemon_auth.project_profile(profile):
+            try:
+                cls.require_project_state(profile, state)
+            except daemon_auth.DaemonTokenError:
+                return False, "project state mismatch"
+            root = daemon_auth.project_directory(profile)
+            setup = state.get("setup_path") or ""
+            deployment = state.get("deployment_id")
+            if (len(expected) != 3
+                    or not re.fullmatch(re.escape(root) + r"/virtuoso_setup[.][a-f0-9]{64}[.]il", setup)
+                    or (deployment is not None and setup != f"{root}/virtuoso_setup.{deployment}.il")
+                    or state.get("deployed_daemon_path") !=
+                    f"{root}/ramic_bridge_daemon_3.{state.get('deployed_daemon_sha256')}.py"
+                    or state.get("deployed_il_path") !=
+                    f"{root}/ramic_bridge.{state.get('deployed_il_sha256')}.il"):
+                return False, "project resource path mismatch"
+            expected[state["compat_setup_path"]] = state.get("deployed_setup_sha256", "")
         if any(
             not path or not re.fullmatch(r"[0-9a-f]{64}", digest)
             for path, digest in expected.items()
@@ -2428,6 +2605,20 @@ class SSHClient:
         )
         try:
             runner = client._require_runner()
+            if daemon_auth.project_profile(profile):
+                check = runner.run_command(
+                    f'd={shlex.quote(root)}; f="$d/auth.token"; '
+                    'if [ ! -e "$d" ] && [ ! -L "$d" ]; then exit 40; fi; '
+                    '[ -d "$d" ] && [ "$(readlink -e "$d")" = "$d" ] || exit 44; '
+                    'if [ ! -e "$f" ] && [ ! -L "$f" ]; then exit 40; fi; '
+                    '[ -f "$f" ] && [ -s "$f" ] && [ ! -L "$f" ] && '
+                    '[ "$(stat -c %u:%a "$d")" = "$(id -u):700" ] && '
+                    '[ "$(stat -c %u:%a:%h "$f")" = "$(id -u):600:1" ]',
+                    timeout=budget.remaining("verify private deployment"), retry_transport_errors=False,
+                )
+                if check.returncode:
+                    return False, ("missing project deployment" if check.returncode == 40
+                                   else "unsafe or unverifiable project deployment")
             for raw_path, expected_digest in expected.items():
                 quoted = shlex.quote(raw_path)
                 command = (
@@ -2440,6 +2631,12 @@ class SSHClient:
                     'value=$(openssl dgst -sha256 "$p") || exit 42; value=${value##* }; '
                     "else exit 43; fi; printf '%s\\n' \"$value\""
                 )
+                if daemon_auth.project_profile(profile):
+                    command = (
+                        f'f={quoted}; if [ ! -e "$f" ] && [ ! -L "$f" ]; then exit 40; fi; '
+                        '[ -s "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] && '
+                        '[ "$(stat -c %u:%a:%h "$f")" = "$(id -u):600:1" ] || exit 44; '
+                    ) + command
                 result = runner.run_command(
                     command,
                     timeout=budget.remaining("verify staged Bridge files"),
@@ -2447,6 +2644,9 @@ class SSHClient:
                 )
                 actual = (result.stdout or "").strip().lower()
                 if result.returncode != 0 or not re.fullmatch(r"[0-9a-f]{64}", actual):
+                    if daemon_auth.project_profile(profile):
+                        reason = "missing" if result.returncode == 40 else "unsafe or unverifiable"
+                        return False, f"{reason} project resource: {raw_path}"
                     details = result.stderr.strip() or result.stdout.strip()
                     return False, details or f"unable to verify staged file: {raw_path}"
                 if actual != expected_digest:
@@ -2871,6 +3071,11 @@ class SSHClient:
         to returning None only under the explicit
         ``VB_ALLOW_UNAUTHENTICATED_DAEMON=1`` opt-in.
         """
+        if _profile_signing_enabled(self._profile):
+            self._daemon_token = _read_profile_signing_token(
+                self, self._profile, timeout=self._timeout if timeout is None else timeout,
+            )
+            return self._daemon_token
         if self._daemon_token and daemon_auth.is_valid_token(self._daemon_token):
             return self._daemon_token
         if self._ssh_runner is None:

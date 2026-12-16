@@ -214,7 +214,9 @@ def _start_one_profile(
     from virtuoso_bridge.transport.tunnel import SSHClient, _is_localhost
 
     is_local = _is_localhost(remote_host)
+    from virtuoso_bridge.daemon_auth import project_profile
 
+    project = project_profile(profile)
     if SSHClient.is_running(profile):
         profile_matcher = getattr(
             SSHClient,
@@ -227,6 +229,10 @@ def _start_one_profile(
             except Exception:
                 profile_matches = False
             if not profile_matches:
+                if project:
+                    print("Refusing to reuse a mismatched project endpoint.")
+                    _project_hint(profile)
+                    return 1
                 print(
                     "[warning] Refusing to reuse the running Bridge endpoint: "
                     "the saved host/user/port identity does not match the current "
@@ -245,6 +251,16 @@ def _start_one_profile(
                 matches = bool(matcher(profile))
             except Exception:
                 matches = False
+        if matches and project:
+            matches, reason = SSHClient.verify_staged_files(profile, SSHClient.read_state(profile) or {})
+            if not matches and not reason.startswith("missing "):
+                print(f"Project deployment check failed: {reason}")
+                _project_hint(profile)
+                return 1
+        if matches and project:
+            _state_or_local_daemon_token(SSHClient.read_state(profile), profile)
+            print("Project tunnel and staged files verified. CIW readiness not tested.")
+            return 0
         if matches:
             msg = "Bridge already running." if is_local else "Tunnel already running."
             print(msg)
@@ -266,6 +282,9 @@ def _start_one_profile(
                 ssh.warm(
                     timeout=_restart_remaining(_deadline, "resource staging")
                 )
+            if project:
+                _project_hint(profile)
+                return 0
             print(
                 "Running daemon is unchanged; explicit `virtuoso-bridge restart` "
                 "is required to activate the staged update."
@@ -399,18 +418,28 @@ def _stop_one() -> int:
     from virtuoso_bridge.transport.tunnel import SSHClient, resolve_auth_token
 
     label = f" [{profile}]" if profile else ""
-    if not SSHClient.is_running(profile):
+    from virtuoso_bridge.daemon_auth import project_profile
+    if not project_profile(profile) and not SSHClient.is_running(profile):
         print(f"No tunnel running{label}.")
         return 0
 
     ssh = SSHClient.from_env(keep_remote_files=True, profile=profile)
-    ssh.stop()
+    try:
+        ssh.stop()
+    except RuntimeError as exc:
+        print(f"Tunnel stop refused{label}: {exc}", file=sys.stderr)
+        return 1
     print(f"Tunnel stopped{label}.")
     return 0
 
 
 def cli_stop() -> int:
     _load_cli_env()
+    if _get_cli_profile() is None:
+        from virtuoso_bridge.daemon_auth import PROJECT_PORTS
+        if any((p or "").lower() in PROJECT_PORTS for p in _discover_profiles()):
+            print("Specify one profile with -p before stopping a project forward.", file=sys.stderr)
+            return 1
     return _for_each_profile(_stop_one)
 
 
@@ -914,6 +943,8 @@ def _restart_one(*, timeout: float = 30.0) -> int:
         print(f"[warning] Refusing daemon restart: {exc}.")
         return 1
 
+    if _project_hint(profile):
+        return 1
     rc = _start_one_profile(profile, _deadline=deadline)
     if rc != 0:
         return rc
@@ -956,6 +987,8 @@ def _autoload_one(profile: str | None, action: str, timeout: float = 10.0) -> in
     from virtuoso_bridge.transport.tunnel import SSHClient
 
     label = f" [{profile}]" if profile else ""
+    if _project_hint(profile):
+        return 1
     expected = _autoload_expected_setup(profile)
     if action == "install":
         # ``warm`` can stage immutable files and ensure/reuse the tunnel.  It
@@ -1024,16 +1057,35 @@ def _state_or_local_daemon_token(
     The token never lives in state.json (normally readable); it is fetched
     over SSH for remote daemons or read from the local token file.  Both
     fallbacks are read-only — the daemon (or `local()`) provisions the file;
-    diagnostics never create one and never raise.
+    diagnostics never create one. Explicit profile signing fails closed.
     """
     from virtuoso_bridge import daemon_auth
-    from virtuoso_bridge.transport.tunnel import _is_localhost
+    from virtuoso_bridge.transport.tunnel import (
+        _is_localhost,
+        _profile_signing_enabled,
+        _read_profile_signing_token,
+    )
 
     remote = bool((state or {}).get("remote_host")) and not _is_localhost(
         (state or {}).get("remote_host")
     )
     if ssh_client is not None:
         remote = ssh_client.ssh_runner is not None
+    if _profile_signing_enabled(profile):
+        if not remote or not state or state.get("profile") != profile:
+            raise daemon_auth.DaemonTokenError("Remote signing state mismatch")
+        from virtuoso_bridge.transport.tunnel import SSHClient
+
+        if daemon_auth.project_profile(profile):
+            SSHClient.require_project_state(profile, state)
+        ssh = ssh_client if ssh_client is not None else SSHClient.from_env(
+            keep_remote_files=True, profile=profile, create_auth_token=False,
+        )
+        try:
+            return _read_profile_signing_token(ssh, profile, timeout=timeout)
+        finally:
+            if ssh_client is None:
+                ssh.close()
     if remote:
         try:
             from virtuoso_bridge.transport.tunnel import SSHClient
@@ -1053,6 +1105,17 @@ def _state_or_local_daemon_token(
             print(f"[warning] daemon token unavailable: {exc}")
             return None
     return daemon_auth.read_local_token()
+
+
+def _project_hint(profile: str | None) -> bool:
+    from virtuoso_bridge.daemon_auth import project_profile
+
+    if not project_profile(profile):
+        return False
+    print(f"Check {profile} identity and pending requests first. For a lost tunnel only, "
+          "use connect. For an idle project with missing files, stage with start. "
+          "Launch the project from its work directory with ./start.sh.")
+    return True
 
 
 def _print_load_hint(setup_path: str) -> None:
@@ -1096,6 +1159,22 @@ def _print_status() -> int:
 
     state = SSHClient.read_state(profile)
     running = SSHClient.is_running(profile)
+
+    from virtuoso_bridge.daemon_auth import project_profile
+    if project_profile(profile):
+        valid, reason = SSHClient.verify_staged_files(profile, state or {})
+        print(f"[{profile}] tunnel={running} deployment={reason}")
+        if running and valid:
+            try:
+                key = _state_or_local_daemon_token(state, profile)
+                client = VirtuosoClient(host="127.0.0.1", port=state["port"], profile=profile, daemon_token=key)
+                caps = client._ensure_daemon_capabilities(time.monotonic() + 5)
+                print(f"Signed daemon hello, CIW PID {caps['virtuoso_pid']}. No SKILL probe sent.")
+                return 0
+            except Exception:
+                print("No verified project daemon response.")
+        _project_hint(profile)
+        return 1
 
     from virtuoso_bridge import __version__
     label = f" [{profile}]" if profile else ""
@@ -1497,8 +1576,13 @@ def cli_status() -> int:
     if _CLI_JSON_ENVELOPE[0]:
         from virtuoso_bridge.transport.tunnel import SSHClient
         profile = _get_cli_profile()
-        print(json.dumps({"tunnel_running": SSHClient.is_running(profile),
-                          "deployment": SSHClient.deployment_status(profile)}))
+        from virtuoso_bridge.daemon_auth import project_profile
+        report = {"tunnel_running": SSHClient.is_running(profile),
+                  "deployment": SSHClient.deployment_status(profile)}
+        if project_profile(profile):
+            valid, reason = SSHClient.verify_staged_files(profile, SSHClient.read_state(profile) or {})
+            report.update(staged_files_verified=valid, staged_files_reason=reason)
+        print(json.dumps(report))
         return 0
     return _for_each_profile(_print_status)
 
@@ -2061,7 +2145,45 @@ def cli_load(*, file: str, timeout: float = 60, quiet: bool = False,
     return 0 if result.status == ExecutionStatus.SUCCESS else 1
 
 
+def _probe_ciw_once(profile, timeout):
+    """Check ownership without the normal client's separate SKILL user query."""
+    from virtuoso_bridge.transport.tunnel import SSHClient
+    from virtuoso_bridge.virtuoso.basic.bridge import VirtuosoClient
+
+    deadline = time.monotonic() + timeout
+    state = SSHClient.read_state(profile)
+    if not state or not SSHClient.is_running(profile) or not SSHClient.staged_profile_config_matches_current(profile):
+        raise RuntimeError("No matching prepared endpoint for the CIW probe")
+    from virtuoso_bridge.daemon_auth import project_profile
+    if project_profile(profile):
+        SSHClient.require_project_state(profile, state)
+    ssh = SSHClient.from_env(profile=profile, keep_remote_files=True, create_auth_token=False)
+    try:
+        key = _state_or_local_daemon_token(state, profile, ssh_client=ssh, timeout=timeout)
+        if not key:
+            raise RuntimeError("Cannot verify CIW probe owner without signed hello")
+        client = VirtuosoClient(host="127.0.0.1", port=state["port"], profile=profile,
+                                daemon_token=key, log_to_ciw=False)
+        caps = client._ensure_daemon_capabilities(deadline)
+        pid = caps.get("virtuoso_pid")
+        if caps.get("auth") != "on" or type(pid) is not int or pid <= 0:
+            raise RuntimeError("Unverified CIW probe identity")
+        if ssh.ssh_runner is not None:
+            owner = ssh.ssh_runner.run_command(
+                f'test "$(stat -c %u /proc/{pid})" = "$(id -u)"',
+                timeout=client._remaining_timeout(deadline), retry_transport_errors=False,
+            )
+            if owner.returncode:
+                raise RuntimeError("CIW probe owner mismatch")
+        client._expected_ciw_pid = pid
+        return client.execute_skill("1+1", timeout=client._remaining_timeout(deadline),
+                                    operation_class=OperationClass.READ_ONLY, retry_connect=False)
+    finally:
+        ssh.close()
+
+
 def cli_eval(*, skill: str | None, stdin: bool, timeout: float = 60,
+             ciw_probe: bool = False,
              quiet: bool = False,
              operation_class: OperationClass = OperationClass.UNKNOWN,
              expected_context: str | None = None, expected_environment: str | None = None) -> int:
@@ -2117,12 +2239,18 @@ def cli_eval(*, skill: str | None, stdin: bool, timeout: float = 60,
         wrapped = guard_context(wrapped, json.loads(Path(expected_context).read_text(encoding="utf-8-sig")))
 
     _load_cli_env()
-    client = _vb_pkg.VirtuosoClient.from_env(profile=_get_cli_profile())
-    result = client.execute_skill(
-        wrapped,
-        timeout=timeout,
-        operation_class=operation_class,
-    )
+    if ciw_probe:
+        if (skill != "1+1" or operation_class != OperationClass.READ_ONLY
+                or expected_context is not None or expected_environment is not None):
+            raise ValueError("CIW probe only supports the fixed read-only expression")
+        result = _probe_ciw_once(_get_cli_profile(), timeout)
+    else:
+        client = _vb_pkg.VirtuosoClient.from_env(profile=_get_cli_profile())
+        result = client.execute_skill(
+            wrapped,
+            timeout=timeout,
+            operation_class=operation_class,
+        )
 
     if not quiet:
         print(json.dumps(
@@ -2970,12 +3098,13 @@ def cli_screen(output=None, display=None, window_id=None, expected_pid=None) -> 
         return 1
 
 
-def cli_screenshot() -> int:
+def cli_screenshot(*, expected_pid=None) -> int:
     """Take a screenshot of a Virtuoso window."""
     _load_cli_env()
     from virtuoso_bridge import VirtuosoClient
 
-    client = VirtuosoClient.from_env()
+    options = {"expected_pid": expected_pid} if expected_pid is not None else {}
+    client = VirtuosoClient.from_env(profile=_get_cli_profile(), **options)
     raw_target = _SCREENSHOT_TARGET[0]
 
     # Resolve target
@@ -2998,6 +3127,9 @@ def cli_screenshot() -> int:
 def cli_recovery(args) -> int:
     _load_cli_env()
     from virtuoso_bridge.recovery_cli import command
+    if (args.recovery_action in ("run", "watch", "worker") and args.action != "connect"
+            and _project_hint(_get_cli_profile())):
+        return 1
     return command(args, _get_cli_profile())
 
 
@@ -3247,6 +3379,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    sp_eval.add_argument("--ciw-probe", action="store_true", help=argparse.SUPPRESS)
     sp_eval.add_argument("skill", nargs="?", default=None,
                          help="SKILL expression to evaluate (omit when using --stdin)")
     sp_eval.add_argument("--stdin", action="store_true",
@@ -3444,6 +3577,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_screenshot.add_argument(
         "target", nargs="?", default="ciw",
         help="ciw (default), current, a view name (schematic/layout/maestro), or window number")
+    sp_screenshot.add_argument("--expected-pid", type=int, default=None)
     sp_screenshot.add_argument("-o", "--output", default=None,
                                help="Output file or directory (default: user artifact screenshots dir)")
     sp_screenshot.add_argument("-p", "--profile", default=None,
@@ -3734,6 +3868,7 @@ def main(argv: list[str] | None = None) -> int:
             save=getattr(args, "save", False), require_window=getattr(args, "require_window", False),
         ),
         "eval": lambda: cli_eval(
+            ciw_probe=args.ciw_probe,
             skill=getattr(args, "skill", None),
             stdin=getattr(args, "stdin", False),
             timeout=getattr(args, "timeout", 60),
@@ -3797,7 +3932,7 @@ def main(argv: list[str] | None = None) -> int:
             window_id=getattr(args, "window"),
             timeout=getattr(args, "timeout", 12),
         ),
-        "screenshot": cli_screenshot,
+        "screenshot": lambda: cli_screenshot(expected_pid=args.expected_pid),
         "windows": cli_windows,
         "snapshot": cli_snapshot,
         "export-visio": cli_export_visio,

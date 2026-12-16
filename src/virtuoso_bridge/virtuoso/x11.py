@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from virtuoso_bridge import daemon_auth
 from virtuoso_bridge.env import load_vb_env
 from virtuoso_bridge.transport.remote_paths import default_virtuoso_bridge_dir, resolve_client_id
 from virtuoso_bridge.transport.ssh import SSHRunner
@@ -25,9 +26,77 @@ logger = logging.getLogger(__name__)
 _HELPER_SCRIPT = Path(__file__).parent.parent / "resources" / "x11_dismiss_dialog.py"
 
 
-def _get_display(display: str | None) -> str | None:
+def _project_process_check(runner, profile, pid, display):
+    """Remote preflight shared by input and daemon-independent screen capture."""
+    if (not daemon_auth.project_profile(profile) or type(pid) is not int or pid <= 0
+            or runner is None or runner.host != os.getenv(f"VB_REMOTE_HOST_{profile}")
+            or runner.user != "userone" or display not in (":1", ":1.0")):
+        raise ValueError("Project requires its SSH host, DISPLAY and a positive expected PID")
+    cwd = "/home/userone/ic_work/" + profile.split("_")[-1] + "_work/work"
+    return f"""
+import os
+p = '/proc/{pid}'
+env = open(p + '/environ', 'rb').read().split(b'\\0')
+argv = open(p + '/cmdline', 'rb').read().split(b'\\0')
+screens = [v[8:] for v in env if v.startswith(b'DISPLAY=')]
+if not (os.stat(p).st_uid == os.getuid() and os.readlink(p + '/exe').endswith('/virtuoso')
+        and os.readlink(p + '/cwd') == '{cwd}' and screens in ([b':1'], [b':1.0'])
+        and b'VIRTUOSO_BRIDGE_PROFILE={profile}' in env and b'VIRTUOSO_BRIDGE_PID={pid}' in env
+        and b'-nograph' not in argv and argv.count(b'-cdslib') == 1
+        and argv[argv.index(b'-cdslib') + 1] == b'{cwd}/cds.lib'):
+    raise ValueError('Unverified project CIW or DISPLAY')
+actual_display = screens[0].decode('ascii')
+"""
+
+
+def _checked_display(runner, py, code):
+    result = _run(runner, f"{py} -c {shlex.quote(code + 'print(actual_display)')}",
+                  5, retry_transport_errors=False)
+    if result.returncode or result.stdout.strip() not in (":1", ":1.0"):
+        raise ValueError("Cannot verify the live project PID and DISPLAY")
+    return result.stdout.strip()
+
+
+def _project_input_identity(runner, profile, pid, display, py):
+    """Check a fresh signed hello and live process, without sending SKILL."""
+    from virtuoso_bridge.transport.tunnel import SSHClient
+    from virtuoso_bridge.virtuoso.basic.bridge import VirtuosoClient
+
+    check = _project_process_check(runner, profile, pid, display)
+    state = SSHClient.read_state(profile) or {}
+    SSHClient.require_project_state(profile, state)
+    ssh = SSHClient.from_env(profile=profile, keep_remote_files=True, create_auth_token=False)
+    try:
+        vc = VirtuosoClient(host="127.0.0.1", port=state["port"], profile=profile,
+                             daemon_token=ssh.ensure_daemon_token(timeout=5))
+        caps = vc._ensure_daemon_capabilities(time.monotonic() + 5)
+        if caps["virtuoso_pid"] != pid:
+            raise ValueError("Signed CIW PID mismatch")
+    finally:
+        ssh.close()
+    root = daemon_auth.project_directory(profile)
+    check += f"""
+import json, time
+identity = dict(line.rstrip().split('=', 1) for line in open('{root}/daemon_identity.txt') if '=' in line)
+ledger = json.load(open('{root}/request-status.json'))
+ok = (identity.get('profile') == '{profile}' and identity.get('ciw_pid') == '{pid}'
+      and identity.get('identity_complete') == '1' and ledger.get('profile') == '{profile}'
+      and identity['epoch'] == ledger['daemon_epoch'] and int(identity['pid']) == ledger['daemon_pid']
+      and -1 < time.time() - ledger['heartbeat_at_epoch'] < 12)
+if not ok:
+    raise ValueError('Project daemon identity mismatch')
+"""
+    return _checked_display(runner, py, check)
+
+
+def _get_display(display: str | None, profile: str | None = None) -> str | None:
     """Resolve display: explicit arg > VB_DISPLAY env var > auto-detect (None)."""
     load_vb_env()
+    if daemon_auth.project_profile(profile):
+        expected = os.getenv(f"VB_DISPLAY_{profile}")
+        if expected not in (":1", ":1.0") or display not in (None, ":1", ":1.0"):
+            raise ValueError("Project DISPLAY mismatch")
+        return display or expected
     if display:
         return display
     return os.getenv("VB_DISPLAY") or None
@@ -132,8 +201,16 @@ def capture_screen(runner, user, output, *, profile=None, display=None, window_i
     output = Path(output).resolve()
     if output.exists():
         raise ValueError(f"Output already exists: {output}")
-    script = _ensure_helper(runner, user, profile)
+    load_vb_env()
+    project = daemon_auth.project_profile(profile)
+    check = ""
+    if project:
+        display = _get_display(display, profile)
+        check = _project_process_check(runner, profile, expected_pid, display)
     py = _detect_remote_python(runner)
+    if project:
+        display = _checked_display(runner, py, check)
+    script = _ensure_helper(runner, user, profile)
     capture_id = None
     if client_area and (not window_id or expected_pid is None):
         raise ValueError("client_area capture requires window_id and expected_pid")
@@ -144,6 +221,9 @@ def capture_screen(runner, user, output, *, profile=None, display=None, window_i
                    if w.get("window_id") == window_id and w.get("mapped")]
         if len(matches) != 1:
             raise ValueError("Target window is not uniquely mapped")
+        if project and (matches[0].get("pid") != expected_pid or matches[0].get("owner_verified") is not True
+                        or matches[0].get("display") not in (":1", ":1.0")):
+            raise ValueError("Unverified project window ownership")
         capture_id = int(window_id if client_area else matches[0].get("frame_id") or window_id, 0)
         # Capture visible root pixels so transient popups are not black holes.
         py = "env -u LD_LIBRARY_PATH -u LD_PRELOAD /usr/bin/python"
@@ -161,6 +241,21 @@ def capture_screen(runner, user, output, *, profile=None, display=None, window_i
     )
     if expected_pid is not None:
         code = code.replace(f"m['find_x11_env']({user!r})", f"m['_read_process_x11_env']({int(expected_pid)})")
+    if project:
+        # Repeat the process and window checks in the actual capture process.
+        guard = check + f"""
+if actual_display != {display!r} or e.get('DISPLAY') != actual_display:
+    raise ValueError('Project display changed before capture')
+"""
+        if window_id:
+            guard += f"""
+items = m['input_targets']({expected_pid}, actual_display)
+owned = [w for w in items if w.get('window_id') == {window_id!r} and w.get('owner_verified')
+         and w.get('pid') == {expected_pid} and w.get('mapped')]
+if len(owned) != 1 or int(({window_id!r} if {client_area!r} else owned[0].get('frame_id') or {window_id!r}), 0) != {capture_id}:
+    raise ValueError('Project window changed before capture')
+"""
+        code = code.replace("os.environ.update(", guard + "os.environ.update(", 1)
     if capture_id is not None:
         code = code[:code.index("subprocess.check_call(")] + (
             "import gtk; "
@@ -185,7 +280,8 @@ def capture_screen(runner, user, output, *, profile=None, display=None, window_i
                 launch_path = remote + ".py"
             else:
                 launch_path = str(launcher)
-            result = _run(runner, f"{py} {shlex.quote(launch_path)}", timeout=20)
+            result = _run(runner, f"{py} {shlex.quote(launch_path)}", timeout=20,
+                          retry_transport_errors=not project)
         if result.returncode:
             raise RuntimeError(result.stderr or result.stdout or "Desktop capture failed")
         if window_id:
@@ -229,7 +325,7 @@ def find_dialogs(
     load_vb_env()
     script = _ensure_helper(runner, user, profile)
     py = _detect_remote_python(runner)
-    resolved = _get_display(display)
+    resolved = _get_display(display, profile)
     cmd = f"{py} {script}"
     if resolved:
         cmd += f" {resolved}"
@@ -248,7 +344,7 @@ def list_windows(
     load_vb_env()
     script = _ensure_helper(runner, user, profile)
     py = _detect_remote_python(runner)
-    resolved = _get_display(display)
+    resolved = _get_display(display, profile)
     cmd = f"{py} {script} --list-windows --json"
     if top_level:
         cmd += " --top-level"
@@ -331,9 +427,11 @@ def dismiss_window(
 ) -> list[dict[str, Any]]:
     """Dismiss an explicit X11 window id with a requested key action."""
     load_vb_env()
+    if daemon_auth.project_profile(profile):
+        raise ValueError("Project requires PID-bound window-input. Launch only with ./start.sh.")
     script = _ensure_helper(runner, user, profile)
     py = _detect_remote_python(runner)
-    resolved = _get_display(display)
+    resolved = _get_display(display, profile)
     cmd = (
         f"{py} {script} --dismiss-window {shlex.quote(window_id)} "
         f"--action {shlex.quote(action)}"
@@ -391,9 +489,11 @@ def window_input(
         import runpy
         runpy.run_path(str(_HELPER_SCRIPT))['validate_window_input_request'](request)
         load_vb_env()
-        script = _ensure_helper(runner, user, profile)
+        resolved = _get_display(display, profile)
         py = _detect_remote_python(runner)
-        resolved = _get_display(display)
+        if daemon_auth.project_profile(profile):
+            resolved = _project_input_identity(runner, profile, request.get("expected_pid"), resolved, py)
+        script = _ensure_helper(runner, user, profile)
     except Exception as exc:
         result=dict(error=str(exc), stage='before-helper-dispatch', sent=False,
                     events_sent=0, completion='not-sent', retry_safe=False, verified=False,
@@ -481,7 +581,9 @@ def input_targets(runner, user, *, pid: int, display=None, profile=None):
     script = _ensure_helper(runner, user, profile)
     py = _detect_remote_python(runner)
     cmd = f"{py} {shlex.quote(script)} --input-targets --pid {pid}"
-    resolved = _get_display(display)
+    resolved = _get_display(display, profile)
+    if daemon_auth.project_profile(profile):
+        resolved = _checked_display(runner, py, _project_process_check(runner, profile, pid, resolved))
     if resolved:
         cmd += f" {shlex.quote(resolved)}"
     items = _parse_result(_run(runner, cmd, timeout=20))
@@ -537,12 +639,15 @@ def dismiss_dialogs(
 
     Returns list of result dicts (found dialogs + dismissal results).
     """
+    load_vb_env()
+    if daemon_auth.project_profile(profile):
+        raise ValueError("Project requires PID-bound window-input. Launch only with ./start.sh.")
     if not allow_legacy_bulk:
         return [{"error": "Bulk dialog dismissal is disabled. Inspect one CIW and use an explicit window/action; legacy bulk requires allow_legacy_bulk=True."}]
     load_vb_env()
     script = _ensure_helper(runner, user, profile)
     py = _detect_remote_python(runner)
-    resolved = _get_display(display)
+    resolved = _get_display(display, profile)
     env_prefix = ""
     for key in ("VB_SAVE_DIALOG_POLICY", "VB_SAVE_DIALOG_CONTEXT"):
         val = os.getenv(key)
@@ -598,9 +703,11 @@ def bootstrap_ciw(
 ) -> list[dict[str, Any]]:
     """Load the generated setup file in one explicit, verified CIW window."""
     load_vb_env()
+    if daemon_auth.project_profile(profile):
+        raise ValueError("Project requires PID-bound window-input. Launch only with ./start.sh.")
     script = _ensure_helper(runner, user, profile)
     py = _detect_remote_python(runner)
-    resolved = _get_display(display)
+    resolved = _get_display(display, profile)
     cmd = (
         f"{py} {script} --bootstrap-window {shlex.quote(window_id)} "
         f"--setup-path {shlex.quote(setup_path)}"

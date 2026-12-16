@@ -1334,3 +1334,108 @@ def test_real_daemon_nonblocking_wait_obeys_timeout(tmp_path, monkeypatch, prefi
     # reader deadline reports missing terminal proof instead of fabricating it.
     with pytest.raises(module.ResponseDrainTimeout, match="RESPONSE_DRAIN_TIMEOUT"):
         module.read_until_delimiter(time.monotonic() + 0.01)
+
+
+class _SigningRunner:
+    def __init__(self, result):
+        self.result = result
+        self.commands = []
+
+    def run_command(self, command, **kwargs):
+        self.commands.append(command)
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+def test_remote_profile_signing_scopes_both_readers(monkeypatch):
+    from virtuoso_bridge.cli import _state_or_local_daemon_token
+    from virtuoso_bridge.transport.tunnel import SSHClient
+
+    for name, key in (("team_a", TOKEN), ("team_b", WRONG_TOKEN)):
+        monkeypatch.setenv(f"VB_PROFILE_SIGNING_{name}", "1")
+        client = SSHClient(remote_host="server", remote_user="user1", profile=name)
+        runner = _SigningRunner(CommandResult(0, key + "\n", ""))
+        client._ssh_runner = runner
+        state = {"profile": name, "remote_host": "server"}
+        assert client.ensure_daemon_token() == key
+        assert _state_or_local_daemon_token(state, name, ssh_client=client) == key
+        assert len(runner.commands) == 2
+        for command in runner.commands:
+            assert f'/.virtuoso-bridge/{name}"' in command
+            assert "cat " in command and "600:1" in command and "700" in command
+            assert not any(s in command for s in ("mkdir", "chmod", "touch", ">"))
+        with pytest.raises(daemon_auth.DaemonTokenError):
+            _state_or_local_daemon_token(dict(state, profile="other"), name, ssh_client=client)
+        assert len(runner.commands) == 2
+
+
+@pytest.mark.parametrize("failure", [
+    CommandResult(1, "", ""), CommandResult(0, "invalid", ""),
+    CommandResult(1, TOKEN, ""), RuntimeError("sensitive output"),
+])
+def test_remote_profile_signing_fails_closed(monkeypatch, failure):
+    from virtuoso_bridge.cli import _state_or_local_daemon_token
+    from virtuoso_bridge.transport.tunnel import SSHClient
+
+    monkeypatch.setenv("VB_PROFILE_SIGNING_team_a", "1")
+    monkeypatch.setenv(daemon_auth.UNAUTH_OPTIN_ENV, "1")
+    client = SSHClient(remote_host="server", remote_user="user1", profile="team_a")
+    runner = _SigningRunner(failure)
+    client._ssh_runner = runner
+    with pytest.raises(daemon_auth.DaemonTokenError, match="unavailable"):
+        client.ensure_daemon_token()
+    with pytest.raises(daemon_auth.DaemonTokenError, match="unavailable"):
+        _state_or_local_daemon_token(
+            {"profile": "team_a", "remote_host": "server"}, "team_a", ssh_client=client,
+        )
+    assert len(runner.commands) == 2
+    assert all("~/.virtuoso-bridge/bridge_token" not in s for s in runner.commands)
+
+
+@pytest.mark.parametrize("name", ["../other", "bad;id", "x" * 65, "bad name"])
+def test_remote_profile_signing_rejects_unsafe_names(monkeypatch, name):
+    from virtuoso_bridge.transport.tunnel import _profile_signing_enabled
+
+    monkeypatch.setenv(f"VB_PROFILE_SIGNING_{name}", "1")
+    with pytest.raises(daemon_auth.DaemonTokenError):
+        _profile_signing_enabled(name)
+
+
+def test_remote_profile_signing_diagnostic_factory_is_read_only(monkeypatch):
+    from virtuoso_bridge.cli import _state_or_local_daemon_token
+    from virtuoso_bridge.transport.tunnel import SSHClient
+
+    monkeypatch.setenv("VB_PROFILE_SIGNING_lab", "1")
+    calls = []
+    runner = _SigningRunner(CommandResult(0, TOKEN, ""))
+
+    def factory(**kwargs):
+        calls.append(kwargs)
+        client = SSHClient(remote_host="server", profile=kwargs["profile"])
+        client._ssh_runner = runner
+        return client
+
+    monkeypatch.setattr(SSHClient, "from_env", factory)
+    for profile in ("legacy", "lab"):
+        state = {"remote_host": "server", "profile": profile}
+        assert _state_or_local_daemon_token(state, profile) == TOKEN
+        assert calls[-1]["create_auth_token"] is False
+    assert runner.commands[0].startswith("cat ~/.virtuoso-bridge/bridge_token")
+    assert "/.virtuoso-bridge/lab" in runner.commands[1]
+    assert len(runner.commands) == 2
+
+
+def test_remote_profile_signing_refuses_misconfiguration(monkeypatch):
+    from virtuoso_bridge.cli import _state_or_local_daemon_token
+    from virtuoso_bridge.transport.tunnel import SSHClient
+
+    state = {"remote_host": "server", "profile": "lab"}
+    client = SSHClient(remote_host="server", profile="different")
+    runner = _SigningRunner(CommandResult(0, TOKEN, ""))
+    client._ssh_runner = runner
+    for setting in ("", "invalid", "1"):
+        monkeypatch.setenv("VB_PROFILE_SIGNING_lab", setting)
+        with pytest.raises(daemon_auth.DaemonTokenError):
+            _state_or_local_daemon_token(state, "lab", ssh_client=client)
+    assert not runner.commands

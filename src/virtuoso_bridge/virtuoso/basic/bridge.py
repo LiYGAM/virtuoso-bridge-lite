@@ -203,6 +203,7 @@ class VirtuosoClient(VirtuosoInterface):
         self._daemon_token = daemon_token
         self._pending_nonce: str | None = None
         self._daemon_caps: dict[str, Any] | None = None
+        self._expected_ciw_pid: int | None = None
         self._remote_virtuoso_pid: int | None = None
         from virtuoso_bridge.virtuoso.dialogs import DialogOps
         self.dialogs = DialogOps(self)
@@ -233,6 +234,7 @@ class VirtuosoClient(VirtuosoInterface):
         timeout: int = 30,
         log_to_ciw: bool = True,
         profile: str | None = None,
+        expected_pid: int | None = None,
     ) -> "VirtuosoClient":
         """Create a VirtuosoClient from environment variables.
 
@@ -251,6 +253,8 @@ class VirtuosoClient(VirtuosoInterface):
             state = SSHClient.read_state(profile)
             if not state:
                 raise RuntimeError("Tunnel state file is missing or invalid.")
+            if daemon_auth.project_profile(profile):
+                SSHClient.require_project_state(profile, state)
             port = state["port"]
             ssh = SSHClient.from_env(keep_remote_files=True, profile=profile)
             client = cls(
@@ -263,9 +267,16 @@ class VirtuosoClient(VirtuosoInterface):
                 daemon_token=_acquire_daemon_token(ssh),
                 profile=profile,
             )
+            if expected_pid is not None:
+                if type(expected_pid) is not int or expected_pid <= 0:
+                    raise ValueError("Expected CIW PID must be positive")
+                client._expected_ciw_pid = expected_pid
+                client._ensure_daemon_capabilities(time.monotonic() + min(timeout, 5))
             client._reject_cross_user_daemon_if_reachable(profile=profile, timeout=min(timeout, 5))
             return client
 
+        if expected_pid is not None:
+            raise RuntimeError("PID-bound capture needs a verified running tunnel")
         # Resolve configuration now; defer daemon authentication until connection.
         ssh = SSHClient.from_env(keep_remote_files=True, profile=profile)
         client = cls(
@@ -290,6 +301,8 @@ class VirtuosoClient(VirtuosoInterface):
         profile: str | None = None,
     ) -> "VirtuosoClient":
         """Create a bridge for a locally running daemon."""
+        if daemon_auth.project_profile(resolve_profile(profile)):
+            raise daemon_auth.DaemonTokenError("Project requires its SSH signing profile")
         if auth_token is None and profile is not None:
             from virtuoso_bridge.transport.tunnel import resolve_auth_token
 
@@ -398,7 +411,10 @@ class VirtuosoClient(VirtuosoInterface):
         # If we have a tunnel, make sure it's up
         if self._tunnel is not None:
             try:
-                self._tunnel.warm()
+                if daemon_auth.project_profile(self._profile):
+                    self._tunnel.connect(timeout=timeout)
+                else:
+                    self._tunnel.warm()
                 self.daemon_token = _acquire_daemon_token(self._tunnel)
                 metadata["tunnel_alive"] = self.is_tunnel_alive
                 self._port = self._tunnel.port  # may have changed due to port auto-retry
@@ -418,11 +434,16 @@ class VirtuosoClient(VirtuosoInterface):
         if not report["tcp_reachable"]:
             errors.append("TCP connection to daemon host:port failed")
         if not report["daemon_responsive"]:
-            errors.append("Daemon did not respond to ping (ensure load() in CIW)")
+            if daemon_auth.project_profile(self._profile):
+                errors.append("Check project identity and pending requests. Use connect for a lost "
+                              "tunnel only. Start the idle project with ./start.sh.")
+            else:
+                errors.append("Daemon did not respond to ping (ensure load() in CIW)")
 
         if errors:
             logger.warning("ensure_ready: %s", report["summary"])
-            if self._tunnel and self._tunnel.setup_path and not report.get("daemon_responsive"):
+            if (not daemon_auth.project_profile(self._profile) and self._tunnel
+                    and self._tunnel.setup_path and not report.get("daemon_responsive")):
                 print(f'\nPlease execute in Virtuoso CIW: load("{self._tunnel.setup_path}")\n')
             return VirtuosoResult(status=ExecutionStatus.ERROR, errors=errors, metadata=metadata)
         logger.info("ensure_ready: %s", report["summary"])
@@ -433,7 +454,10 @@ class VirtuosoClient(VirtuosoInterface):
         if self._tunnel is None:
             return VirtuosoResult(status=ExecutionStatus.SUCCESS)
         try:
-            self._tunnel.warm(timeout=timeout)
+            if daemon_auth.project_profile(self._profile):
+                self._tunnel.connect(timeout=timeout)
+            else:
+                self._tunnel.warm(timeout=timeout)
             self._port = self._tunnel.port
             return VirtuosoResult(
                 status=ExecutionStatus.SUCCESS,
@@ -573,7 +597,7 @@ class VirtuosoClient(VirtuosoInterface):
                     )
                     if (
                         protocol_version == 3
-                        and not used_v2_fallback
+                        and retry_connect and not used_v2_fallback
                         and raw_response == b"\x15PROTOCOL_V2_REQUIRED"
                     ):
                         protocol_version = 2
@@ -1050,6 +1074,8 @@ let((result winName ciwNum)
         user = (getattr(runner, "user", None) or os.getenv("VB_REMOTE_USER")
                 or os.getenv("USER") or os.getenv("USERNAME") or "local")
         profile = getattr(self._tunnel, "_profile", None) if self._tunnel else None
+        if daemon_auth.project_profile(self._profile) and profile != self._profile:
+            raise ValueError("Project input requires a matching tunnel")
         return runner, user, profile
 
     def input_targets(self, *, pid, **options):
@@ -1842,6 +1868,9 @@ let((result winName ciwNum)
         # New factories negotiate signed capabilities before sending any SKILL.
         if self._daemon_token is None and callable(getattr(self._tunnel, "ensure_daemon_token", None)):
             self.daemon_token = self._tunnel.ensure_daemon_token(timeout=self._remaining_timeout(deadline))
+        project = daemon_auth.project_profile(self._profile)
+        if project and (not self._daemon_token or protocol_version != 3):
+            raise daemon_auth.DaemonAuthError("Project requires authenticated v3")
         signed = self._daemon_token is not None or not self._auth_token
         caps = self._ensure_daemon_capabilities(deadline) if signed else {}
         nonce = None
@@ -1876,6 +1905,8 @@ let((result winName ciwNum)
                 # before relying on it.
                 if exclusive:
                     request_payload["exclusive"] = True
+                if project:
+                    request_payload.update(profile=self._profile, virtuoso_pid=caps["virtuoso_pid"])
                 if signed:
                     request_payload.pop("auth_token", None)
                     request_payload["proto"] = daemon_auth.PROTOCOL_VERSION
@@ -2330,12 +2361,21 @@ let((result winName ciwNum)
         ``ConnectionRefusedError``/``OSError`` propagate so callers can apply
         their normal connect-retry policy.
         """
-        if self._daemon_caps is not None and not refresh:
+        project = daemon_auth.project_profile(self._profile)
+        if project and (not daemon_auth.is_valid_token(self._daemon_token)
+                        or self._host != "127.0.0.1"
+                        or self._port != daemon_auth.PROJECT_PORTS[self._profile] + 2):
+            raise daemon_auth.DaemonAuthError("Invalid project signing or endpoint")
+        if self._expected_ciw_pid is not None and not self._daemon_token:
+            raise daemon_auth.DaemonAuthError("PID checks require authenticated capabilities")
+        if self._daemon_caps is not None and not refresh and not project and self._expected_ciw_pid is None:
             return self._daemon_caps
         payload = self._build_hello_payload()
         nonce = payload["nonce"]
         raw = self._exchange_payload(payload, deadline)
 
+        if project and (raw[:1] != b"\x02" or not daemon_auth.looks_like_hex_mac(raw[1:])):
+            raise daemon_auth.DaemonAuthError("Project requires signed hello. Check identity and pending requests.")
         if raw[:1] == b"\x15":
             message = raw[1:].decode("utf-8", errors="ignore").strip()
             if message.startswith("AuthError"):
@@ -2358,9 +2398,14 @@ let((result winName ciwNum)
         if self._daemon_token and daemon_auth.looks_like_hex_mac(body):
             # Signed capabilities from an auth-enabled daemon: verify, then
             # strictly type-check.
-            caps = self._parse_caps(
-                daemon_auth.verify_response_bytes(raw, self._daemon_token, nonce)[1:]
-            )
+            try:
+                caps = self._parse_caps(
+                    daemon_auth.verify_response_bytes(raw, self._daemon_token, nonce)[1:]
+                )
+            except daemon_auth.DaemonAuthError:
+                if project:
+                    raise daemon_auth.DaemonAuthError("Invalid signed project hello. Check identity and pending requests.") from None
+                raise
         elif self._daemon_token:
             # Unsigned hello reply while we hold a token: either an
             # explicitly auth-disabled daemon (which cannot sign anything we
@@ -2403,6 +2448,13 @@ let((result winName ciwNum)
                     "insecure legacy mode"
                 )
 
+        if self._expected_ciw_pid is not None and (
+                caps.get("auth") != "on" or caps.get("virtuoso_pid") != self._expected_ciw_pid):
+            raise daemon_auth.DaemonAuthError("Signed CIW PID mismatch")
+        if project and (caps.get("auth") != "on" or caps.get("profile") != self._profile
+                        or not caps.get("virtuoso_pid")
+                        or 3 not in caps.get("bridge_protocol_versions", [])):
+            raise daemon_auth.DaemonAuthError("Signed project identity or protocol mismatch")
         # Free identity data from the (signed, when auth is on) handshake.
         pid = caps.get("virtuoso_pid")
         if isinstance(pid, int) and pid > 0:
@@ -2470,6 +2522,8 @@ def _acquire_daemon_token(ssh: Any) -> str | None:
     requires the explicit ``VB_ALLOW_UNAUTHENTICATED_DAEMON=1`` opt-in (then
     None is returned).
     """
+    if daemon_auth.project_profile(getattr(ssh, "_profile", None)):
+        return ssh.ensure_daemon_token()
     if ssh is not None and (
         getattr(ssh, "ssh_runner", None) is not None
         or getattr(ssh, "_ssh_runner", None) is not None

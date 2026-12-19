@@ -821,17 +821,31 @@ def _record_request(request_id, state, **fields):
         entry.update(fields)
         entry["state"] = state
         entry["updated_at_epoch"] = time.time()
-        _REQUESTS[request_id] = entry
-        if request_id in _REQUEST_ORDER:
-            _REQUEST_ORDER.remove(request_id)
-        _REQUEST_ORDER.append(request_id)
-        _trim_request_history_locked()
-        if state in _ACTIVE_STATES:
-            _ACTIVE_REQUEST_ID = request_id
-        elif _ACTIVE_REQUEST_ID == request_id:
-            _ACTIVE_REQUEST_ID = None
-        _write_request_state()
-
+        # No CIW dispatch is allowed until the reservation is durable. A
+        # failed write must also undo any eviction from the bounded history.
+        requests, order = _REQUESTS.copy(), _REQUEST_ORDER[:]
+        cache, size = _RESPONSE_CACHE.copy(), _RESPONSE_CACHE_BYTES
+        active = _ACTIVE_REQUEST_ID
+        try:
+            _REQUESTS[request_id] = entry
+            if request_id in _REQUEST_ORDER:
+                _REQUEST_ORDER.remove(request_id)
+            _REQUEST_ORDER.append(request_id)
+            _trim_request_history_locked()
+            if state in _ACTIVE_STATES:
+                _ACTIVE_REQUEST_ID = request_id
+            elif _ACTIVE_REQUEST_ID == request_id:
+                _ACTIVE_REQUEST_ID = None
+            _write_request_state()
+        except Exception:
+            _REQUESTS.clear()
+            _REQUESTS.update(requests)
+            _REQUEST_ORDER[:] = order
+            _RESPONSE_CACHE.clear()
+            _RESPONSE_CACHE.update(cache)
+            _RESPONSE_CACHE_BYTES = size
+            _ACTIVE_REQUEST_ID = active
+            raise
 
 def _trim_request_history_locked():
     """Evict only terminal history; never forget queued or active work."""
@@ -1770,6 +1784,14 @@ def _admit_external_connection(conn, addr, request_data=None):
                     protocol_version, request_id, "rejected", "NAK", "BRIDGE_RETIRED",
                     request_digest_sha256=request_digest,
                 )
+            elif not previous and _RECOVERY.has_submission(request_id):
+                # A submit receipt can outlive the short v3 history. It is
+                # never a v3 result and must not authorize another dispatch.
+                response = _format_client_response(
+                    protocol_version, request_id, "duplicate_pending", "NAK",
+                    "REQUEST_ALREADY_SEEN_NO_CACHED_RESPONSE",
+                    request_digest_sha256=request_digest,
+                )
             elif previous and previous.get("request_digest_sha256") != request_digest:
                 response = _format_client_response(
                     protocol_version, request_id, "rejected", "NAK",
@@ -2240,7 +2262,7 @@ def _reserve_direct(request_id, skill, channel):
     """Reserve a non-queued execution while holding the shared admission lock."""
     if _RETIRE_EVENT.is_set():
         return None, "BRIDGE_RETIRED"
-    if request_id in _REQUESTS:
+    if request_id in _REQUESTS or _RECOVERY.has_submission(request_id):
         return None, "REQUEST_ALREADY_SEEN_NO_CACHED_RESPONSE"
     # A worker may already have popped the queue but not yet set ACTIVE.
     if (_EXCLUSIVE_REQUEST_ID or _ACTIVE_REQUEST_ID or not _REQUEST_QUEUE.empty()
@@ -2266,7 +2288,9 @@ def _submit_admitted(request_id, skill):
             return existing
         generation, reason = _reserve_direct(request_id, skill, "submit")
         if reason:
-            state = "busy" if reason == "IPC lane is busy" else "rejected"
+            if reason == "IPC lane is busy":
+                return _RECOVERY.remember_busy(request_id, skill)
+            state = "rejected"
             if reason == "REQUEST_ALREADY_SEEN_NO_CACHED_RESPONSE":
                 state = "unknown"
             return dict(request_id=request_id, daemon_instance=_RECOVERY.instance_id,

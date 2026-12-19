@@ -92,7 +92,7 @@ class _Connection:
 def _load_functions(filename: str, names: set[str], namespace: dict[str, object]) -> dict[str, object]:
     namespace.setdefault("_monotonic", lambda: 0.0)
     namespace.setdefault("PROJECT", False)
-    namespace.setdefault("_RECOVERY", SimpleNamespace(lane_state=lambda: {"state": "idle"}))
+    namespace.setdefault("_RECOVERY", SimpleNamespace(lane_state=lambda: {"state": "idle"}, has_submission=lambda key: False))
     # Queue/drain unit fixtures begin after successful authentication.
     namespace.setdefault("_authenticate_connection", lambda conn, request: (conn, request, False))
     namespace.setdefault("_AuthenticatedConnection", type("SignedConnection", (), {}))

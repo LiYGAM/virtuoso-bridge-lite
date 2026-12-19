@@ -452,6 +452,22 @@ class RecoverableRequestManager(object):
             if self._lane_owner == "legacy":
                 self._lane_owner = None
 
+    def has_submission(self, request_id):
+        """Include busy/rejected tombstones that receipt() deliberately hides."""
+        with self._lock:
+            self._cleanup_locked()
+            return request_id in self._entries
+
+    def remember_busy(self, request_id, skill):
+        """Preserve a submit refusal from the outer daemon admission gate."""
+        with self._lock:
+            existing = self.existing_submission(request_id, skill)
+            if existing is not None:
+                return existing
+            return self._remember_terminal_locked(
+                request_id, self._fingerprint(skill), "busy", "IPC lane is busy"
+            )
+
     def existing_submission(self, request_id, skill):
         """Look up a duplicate without ever starting a new worker."""
         with self._lock:

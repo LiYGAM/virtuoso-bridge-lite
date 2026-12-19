@@ -207,7 +207,7 @@ def test_configured_limit_in_daemon_and_recovery(monkeypatch, tmp_path):
 
 def test_both_daemons_share_the_same_admission_logic():
     base = Path(recovery.__file__).parent
-    names = {"_reserve_direct", "_submit_admitted", "_admit_legacy", "_finish_exclusive_request"}
+    names = {"_record_request", "_reserve_direct", "_submit_admitted", "_admit_legacy", "_finish_exclusive_request"}
     implementations = []
     for version in ("3", "27"):
         tree = ast.parse((base / ("ramic_bridge_daemon_" + version + ".py")).read_text(encoding="utf-8"))
@@ -240,3 +240,63 @@ def test_oversized_queued_result_has_no_terminal_proof_and_next_frame_is_aligned
                 response[1:], 0, request_id=key, request_digest_sha256=entry["request_digest_sha256"],
             )
             assert result.ok and result.output == "next"
+
+
+@pytest.mark.parametrize("channel", ["legacy", "submit"])
+def test_direct_reservation_rolls_back_on_disk_error(monkeypatch, tmp_path, channel):
+    module = _import_daemon(monkeypatch, tmp_path)
+    module.REQUEST_STATE_FILE = str(tmp_path / "ledger.json")
+    module._MAX_REQUESTS = 1
+    module._record_request("old", "succeeded")
+    module._RESPONSE_CACHE["old"] = b"result"
+    module._RESPONSE_CACHE_BYTES = 6
+    key = _request_id()
+    calls = []
+    monkeypatch.setattr(module, "_transmit_and_read", lambda *a: calls.append(a) or b"\x02ok")
+
+    def fail():
+        raise IOError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_write_request_state", fail)
+        with pytest.raises(IOError, match="disk full"):
+            if channel == "legacy":
+                module._admit_legacy(key, "legacy()")
+            else:
+                module._submit_admitted(key, "submit()")
+    assert not calls and module._ACTIVE_REQUEST_ID is None
+    assert module._REQUEST_ORDER == list(module._REQUESTS) == ["old"]
+    assert module._RESPONSE_CACHE == {"old": b"result"} and module._RESPONSE_CACHE_BYTES == 6
+    assert not module._RECOVERY.has_submission(key)
+    assert module._RECOVERY.lane_state()["state"] == "idle"
+    assert module._admit_external_connection(Connection(), None, _framed(module))
+    assert module._REQUEST_QUEUE.qsize() == 1
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_submit_receipt_fences_v3_and_legacy_even_after_history_eviction(monkeypatch, tmp_path, busy):
+    module = _import_daemon(monkeypatch, tmp_path)
+    key = _request_id()
+    calls = []
+    monkeypatch.setattr(module, "_transmit_and_read", lambda code: calls.append(code) or b"\x02ok")
+    if busy:
+        module._EXCLUSIVE_REQUEST_ID = "reserved"
+        assert _submit(module, key)["state"] == "busy"
+        assert module._RECOVERY.receipt(key)["state"] == "unknown"
+        module._EXCLUSIVE_REQUEST_ID = None
+    else:
+        assert _submit(module, key)["state"] in ("running", "completed")
+        assert module._RECOVERY.wait(key, 2)["state"] == "completed"
+    for index in range(64):
+        module._record_request("later-%d" % index, "succeeded")
+    assert len(module._REQUESTS) == 64 and key not in module._REQUESTS
+    assert _submit(module, key)["state"] == ("busy" if busy else "completed")
+    assert module._admit_legacy(key, "legacy()")[0] is None
+    for code in ("submit()", "other()"):
+        conn = Connection()
+        request = _framed(module, request_id=key, skill=code, exclusive=False)
+        assert not module._admit_external_connection(conn, None, request)
+        signed = daemon_auth.verify_response_bytes(conn.output, TOKEN, request["nonce"])
+        assert b"REQUEST_ALREADY_SEEN_NO_CACHED_RESPONSE" in signed
+    assert module._REQUEST_QUEUE.empty()
+    assert calls == ([] if busy else ["submit()"])

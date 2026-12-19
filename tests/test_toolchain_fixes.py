@@ -21,7 +21,7 @@ def test_edit_save_requires_confirmed_true(kind, value):
             with editor as batch: batch.add('t')
     else:
         with editor as batch: batch.add('t')
-    assert len(calls) == 1 and 'unless(dbSave(rbCv)' in calls[0]
+    assert len(calls) == 1 and 'unless(dbSave(vbEditorCv)' in calls[0]
     assert 'save-target-mismatch' in calls[0]
 
 

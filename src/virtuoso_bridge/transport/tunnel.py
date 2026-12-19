@@ -7,10 +7,10 @@ localhost:port TCP endpoint; SSHClient makes that endpoint available.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.resources
 import base64
 from contextlib import contextmanager
-import hashlib
 import json
 import logging
 import math
@@ -25,6 +25,7 @@ import stat
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -33,8 +34,14 @@ from virtuoso_bridge.env import load_vb_env, resolve_env_path
 from virtuoso_bridge.profile import resolve_profile
 from virtuoso_bridge.runtime_paths import config_dir, legacy_cache_state_file, state_dir
 from virtuoso_bridge.transport.remote_paths import (
+    REMOTE_SCRATCH_ROOT_ENV,
     default_virtuoso_bridge_dir,
+    instance_scratch_root,
+    private_dir_shell_prelude,
+    private_dirs_below,
+    remote_scratch_root,
     resolve_client_id,
+    resolve_remote_scratch_root,
     resolve_remote_username,
 )
 from virtuoso_bridge.transport.remote_roles import remote_host_roles_from_os
@@ -43,8 +50,12 @@ from virtuoso_bridge.transport.ssh import (
     SSHRunner,
     _TimeoutBudget,
     _process_is_alive,
+    _pid_is_alive,
+    _process_identity,
+    _saved_tunnel_pid_matches,
     ssh_backend_env_from_os,
     ssh_proxy_url_from_os,
+    verbose_from_env,
 )
 
 logger = logging.getLogger(__name__)
@@ -76,6 +87,8 @@ def heartbeat_is_fresh(ledger: dict[str, Any] | None, *, elapsed: float = 0.0) -
     age = (ledger or {}).get("heartbeat_age_seconds")
     return type(age) in (int, float) and elapsed >= 0.0 and -1.0 <= age <= 5.0 - elapsed
 
+class RetainedTunnelStateError(RuntimeError):
+    """A saved tunnel state file cannot be reconciled; nothing was started."""
 
 _TUNNEL_STARTUP_SETTLE_SECONDS = 1.0
 
@@ -533,6 +546,15 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
+def _ramic_script(filename: str) -> str:
+    """Run shipped helpers over SSH without importing code from remote cwd."""
+    paths = _find_ramic_helper("ramic_paths.py").read_text(encoding="ascii")
+    source = _find_ramic_helper(filename).read_text(encoding="ascii")
+    return ("import sys, types\n"
+            "module = types.ModuleType('ramic_paths')\n"
+            "sys.modules['ramic_paths'] = module\n"
+            "exec(compile(%r, 'ramic_paths.py', 'exec'), module.__dict__)\n"
+            "exec(compile(%r, %r, 'exec'))\n" % (paths, source, filename))
 
 
 def _is_localhost(host: str | None) -> bool:
@@ -542,12 +564,80 @@ def _is_localhost(host: str | None) -> bool:
     return host.strip().lower() in ("localhost", "127.0.0.1", "::1")
 
 
-def _state_file(profile: str | None = None) -> Path:
-    name = f"state_{profile}.json" if profile else "state.json"
-    return state_dir() / name
+def _tunnel_target(user: str | None, host: str | None, remote_port: Any) -> str | None:
+    """``user@host:port`` naming the daemon a tunnel leads to, or None."""
+    host = (host or "").strip().rstrip(".").lower()
+    if not host:
+        return None
+    user = (user or "").strip()
+    try:
+        port = f":{int(remote_port)}" if remote_port not in (None, "") else ""
+    except (TypeError, ValueError):
+        port = ""
+    return f"{user + '@' if user else ''}{host}{port}"
 
 
-def _state_file_candidates(profile: str | None = None) -> list[Path]:
+def _configured_target(profile: str | None = None) -> str | None:
+    """The tunnel target of the configuration already loaded into os.environ.
+
+    Resolved like :meth:`SSHClient.from_env`, so two ``.env`` files for
+    different hosts, users or daemon ports name different tunnels.
+    """
+    roles = remote_host_roles_from_os(profile, load=False)
+    host = roles.daemon_host or roles.legacy_host
+    if not host:
+        return None
+    from virtuoso_bridge.virtuoso.basic.bridge import _default_remote_port
+
+    suffix = f"_{profile}" if profile else ""
+    try:
+        port = int(os.getenv(f"VB_REMOTE_PORT{suffix}", "").strip() or _default_remote_port(roles.remote_user))
+    except (TypeError, ValueError):
+        port = _default_remote_port(roles.remote_user)
+    return _tunnel_target(roles.remote_user, host, port)
+
+
+def _state_target_matches(state: dict[str, Any], target: str) -> bool:
+    """Whether a saved state describes *target*.
+
+    Remote states must record a host and port, even when their filename or
+    target field already matches. Older local-only states remain readable.
+    """
+    if state.get("target") and state["target"] != target:
+        return False
+    if state.get("mode") == "remote":
+        if type(state.get("remote_port")) is not int or not 1 <= state["remote_port"] <= 65535:
+            return False
+        if not (state.get("daemon_host") or state.get("remote_host")):
+            return False
+    saved = _tunnel_target(
+        state.get("remote_user"),
+        str(state.get("daemon_host") or state.get("remote_host") or ""),
+        state.get("remote_port"),
+    )
+    if saved is None:
+        return True
+    if "@" not in saved and "@" in target:
+        target = target.split("@", 1)[1]
+    if ":" not in saved and ":" in target:
+        target = target.rsplit(":", 1)[0]
+    return saved == target
+
+
+def _state_file(profile: str | None = None, target: str | None = None) -> Path:
+    """State of the tunnel for *profile* and *target*.
+
+    Each target keeps its own file, so ``.env`` files for different hosts
+    can run tunnels side by side without a profile. The file without a
+    target is the format earlier versions wrote.
+    """
+    name = f"state_{profile}" if profile else "state"
+    if target:
+        name += "-" + re.sub(r"[^A-Za-z0-9@._-]", "_", target)
+    return state_dir() / f"{name}.json"
+
+
+def _legacy_state_files(profile: str | None = None) -> list[Path]:
     primary = _state_file(profile)
     legacy = legacy_cache_state_file(profile)
     return [primary] if primary == legacy else [primary, legacy]
@@ -629,6 +719,142 @@ def remote_bind_allowed(profile: str | None = None) -> bool:
         if os.getenv(key, "").strip().lower() in {"1", "true", "yes", "on"}:
             return True
     return False
+_CONFIGURED: Any = object()
+
+
+def _selection_file(profile: str | None = None) -> Path:
+    roles = remote_host_roles_from_os(profile, load=False)
+    suffix = f"_{profile}" if profile else ""
+    key = json.dumps([roles.daemon_host, roles.gui_host, roles.remote_user, profile,
+                      str(resolve_env_path() or ""), os.getenv(f"VB_REMOTE_WORK_DIR{suffix}", ""),
+                      os.getenv(f"VB_REMOTE_PORT{suffix}", ""), remote_scratch_root()])
+    return state_dir() / ("instance-" + hashlib.sha256(key.encode()).hexdigest()[:24] + ".json")
+
+
+def _read_selection(profile: str | None = None) -> dict:
+    from virtuoso_bridge.instance_discovery import InstanceSelectionError, validate_record
+    try:
+        value = _read_private_json(_selection_file(profile))
+        if not isinstance(value, dict):
+            raise ValueError("selection must be an object")
+        record = validate_record(value.get("record"))
+        if type(value.get("port")) is not int or value["port"] != record["port"]:
+            raise ValueError("selection port differs from its record")
+        roles = remote_host_roles_from_os(profile, load=False)
+        if value.get("target") != _tunnel_target(roles.remote_user, roles.daemon_host, record["port"]):
+            raise ValueError("selection target differs from configuration")
+        return value
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise InstanceSelectionError("Invalid saved instance selection at %s: %s. "
+                                     "Inspect this file before selecting again." % (_selection_file(profile), exc)) from exc
+
+
+def _read_private_json(path: Path, *, legacy_metadata: bool = False) -> Any:
+    """Read only a private regular state file, checking the opened inode.
+
+    Windows relies on the user's protected state directory/ACLs. POSIX mode
+    checks are deliberately not presented as Windows ACL validation.
+    """
+    # Absence is not unsafe input, even when an old installation left the
+    # directory permissive. Validate its permissions before reading any file.
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or path.is_symlink():
+        raise ValueError("State must be a regular file, not a symlink")
+    parent = path.parent.lstat()
+    if not stat.S_ISDIR(parent.st_mode) or path.parent.is_symlink():
+        raise ValueError("State parent must be a real directory")
+    mask = 0o022 if legacy_metadata else 0o077
+    if legacy_metadata and os.name == "posix":
+        for ancestor in path.absolute().parents:
+            metadata = ancestor.lstat()
+            trusted_sticky = metadata.st_uid == 0 and bool(metadata.st_mode & stat.S_ISVTX)
+            if (not stat.S_ISDIR(metadata.st_mode) or ancestor.is_symlink()
+                    or metadata.st_uid not in (0, os.geteuid())
+                    or (metadata.st_mode & 0o022 and not trusted_sticky)):
+                raise ValueError("Unsafe connection-state ancestor: " + str(ancestor))
+    if os.name == "posix" and (parent.st_uid != os.geteuid() or parent.st_mode & mask):
+        raise ValueError("State directory must belong to this user with private permissions")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
+            raise ValueError("State file changed while opening")
+        if os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & mask):
+            raise ValueError("State file must belong to this user with private permissions")
+        if info.st_size > 1024 * 1024:
+            raise ValueError("State file is too large")
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            fd = -1
+            value = json.load(stream)
+        if legacy_metadata and os.name == "posix" and (parent.st_mode | info.st_mode) & 0o077:
+            # Only the non-secret schema written before instance discovery may
+            # use historical umask-022 permissions. Never apply this exception
+            # to signed selections, credentials or new process identity state.
+            fields = {"mode", "port", "remote_port", "tunnel_pid", "target", "remote_user",
+                      "remote_host", "daemon_host", "deploy_host", "gui_host", "spectre_host",
+                      "daemon_endpoint_hostname", "setup_path", "identity_path", "profile", "started_at"}
+            if not isinstance(value, dict) or not set(value).issubset(fields):
+                raise ValueError("Permissive permissions are allowed only for historical connection metadata")
+            _validate_state(value)
+        return value
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _validate_state(state: Any) -> dict[str, Any]:
+    if not isinstance(state, dict) or state.get("mode") not in ("local", "remote"):
+        raise ValueError("Invalid state object/mode")
+    if type(state.get("port")) is not int or not 1 <= state["port"] <= 65535:
+        raise ValueError("Invalid local port")
+    if state["mode"] == "remote":
+        if (type(state.get("remote_port")) is not int or not 1 <= state["remote_port"] <= 65535
+                or type(state.get("tunnel_pid")) is not int or state["tunnel_pid"] <= 0
+                or not isinstance(state.get("daemon_host") or state.get("remote_host"), str)
+                or not (state.get("daemon_host") or state.get("remote_host"))
+                or (state.get("remote_user") is not None and not isinstance(state["remote_user"], str))):
+            raise ValueError("Invalid saved tunnel endpoint/PID")
+    if state.get("tunnel_identity") is not None and not isinstance(state["tunnel_identity"], dict):
+        raise ValueError("Invalid saved tunnel process identity")
+    if state.get("instance_record") is not None:
+        from virtuoso_bridge.instance_discovery import validate_record
+        record = validate_record(state["instance_record"])
+        if record["port"] != state.get("remote_port", state["port"]):
+            raise ValueError("State port differs from its record")
+    target = state.get("target")
+    if target is not None and (not isinstance(target, str) or not _state_target_matches(state, target)):
+        raise ValueError("State target differs from its endpoint")
+    return state
+
+
+def _write_private_json(path: Path, value: dict) -> None:
+    """Publish one complete private state without discarding its predecessor."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        if path.parent.is_symlink() or path.parent.stat().st_uid != os.geteuid():
+            raise ValueError("State directory must belong to this user and not be a symlink")
+        path.parent.chmod(0o700)
+    fd, temporary = tempfile.mkstemp(prefix=".state-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Windows readers and concurrent replacers can briefly hold a handle
+        # without FILE_SHARE_DELETE. Keep the old complete file until publish.
+        for attempt in range(8):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 7:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 # ---------------------------------------------------------------------------
 # Resource helpers (moved from bridge.py)
@@ -661,6 +887,20 @@ def _find_ramic_bridge_daemon(python_major: int) -> Path:
     raise FileNotFoundError(f"Cannot locate {filename} in virtuoso_bridge.virtuoso.basic.resources.")
 
 
+def _find_ramic_helper(filename: str) -> Path:
+    try:
+        resources = importlib.resources.files("virtuoso_bridge.virtuoso.basic.resources")
+        helper_ref = resources / filename
+        with importlib.resources.as_file(helper_ref) as helper_path:
+            if helper_path.is_file():
+                return helper_path
+    except (ModuleNotFoundError, FileNotFoundError, TypeError):
+        pass
+    raise FileNotFoundError(
+        f"Cannot locate {filename} in virtuoso_bridge.virtuoso.basic.resources."
+    )
+
+
 
 def _parse_daemon_identity(text: str) -> dict[str, str]:
     identity: dict[str, str] = {}
@@ -691,11 +931,22 @@ def _generate_virtuoso_setup_il(
     profile: str | None = None,
     deployment_id: str = "",
     il_sha256: str = "",
+    listen_all: bool = False,
+    scratch_root: str | None = None,
 ) -> str:
+    from virtuoso_bridge.virtuoso.ops import escape_skill_string
+    allow_remote_bind = allow_remote_bind or listen_all
+    port_line = f'setShellEnvVar("RB_PORT" "{port}")\n'
+    if port == 0:
+        # Registered bootstraps accept a per-CIW request before consulting saved
+        # directory/account requests. Keep legacy fixed-port generation unchanged.
+        port_line = 'unless(getShellEnvVar("RB_PORT")\n' + port_line + ')\n'
+    scratch_line = (f'setShellEnvVar("RB_SCRATCH_ROOT" "{escape_skill_string(scratch_root)}")\n'
+                    if scratch_root else "")
     identity_line = (
         f'setShellEnvVar("RB_IDENTITY_PATH" "{identity_path}")\n'
         if identity_path
-        else ""
+        else 'setShellEnvVar("RB_IDENTITY_PATH" "")\n'
     )
     return (
         "; Virtuoso CIW Setup Script - RAMIC Bridge\n"
@@ -705,7 +956,10 @@ def _generate_virtuoso_setup_il(
         "; Set environment variables\n"
         f'setShellEnvVar("RB_DAEMON_PATH" "{daemon_path}")\n'
         f'setShellEnvVar("RB_PYTHON_PATH" "{python_cmd}")\n'
-        f'setShellEnvVar("RB_PORT" "{port}")\n'
+        f"{port_line}"
+        f'setShellEnvVar("RB_AUTO_PORT" "{1 if port == 0 else 0}")\n'
+        f"{scratch_line}"
+        f'setShellEnvVar("RB_LISTEN_ALL" "{1 if listen_all else 0}")\n'
         f'setShellEnvVar("RB_AUTH_TOKEN_FILE" "{auth_token_path}")\n'
         f'setShellEnvVar("RB_REQUEST_STATE_FILE" "{request_state_path}")\n'
         f'setShellEnvVar("RB_PROFILE" "{profile or ""}")\n'
@@ -720,6 +974,15 @@ def _generate_virtuoso_setup_il(
         "\n"
         "; Setup complete!\n"
     )
+
+
+_SETUP_PORT_RE = re.compile(r'^setShellEnvVar\("RB_PORT" "(\d+)"\)$', re.MULTILINE)
+
+
+def _setup_port(text: str) -> int | None:
+    """Daemon port that a generated virtuoso_setup.il starts, if any."""
+    match = _SETUP_PORT_RE.search(text or "")
+    return int(match.group(1)) if match else None
 
 
 def _update_env_file(key: str, value: str) -> bool:
@@ -862,8 +1125,25 @@ class SSHClient:
         deploy_host: str | None = None,
         gui_host: str | None = None,
         spectre_host: str | None = None,
+        listen_all: bool = False,
+        discover_instances: bool = False,
+        expected_work_dir: str = "",
+        selected_port: int | None = None,
+        shared_setup: str = "",
+        replace_setup: bool = False,
     ) -> None:
         self._daemon_host = daemon_host or remote_host
+        if daemon_auth.project_profile(profile) and (listen_all or discover_instances or selected_port is not None):
+            raise daemon_auth.DaemonTokenError("Project requires its fixed SSH endpoint and DISPLAY")
+        self._listen_all = listen_all
+        self._discover_instances = discover_instances
+        self._legacy_fallback = False
+        self._legacy_port: int | None = None
+        self._expected_work_dir = expected_work_dir
+        self._selected_port = selected_port
+        self._shared_setup = shared_setup
+        self._replace_setup = replace_setup
+        self.instance_record: dict | None = None
         self._gui_host = gui_host or remote_host
         self._deploy_host = deploy_host or self._gui_host
         self._spectre_host = spectre_host or remote_host
@@ -877,7 +1157,6 @@ class SSHClient:
         self._timeout = timeout
         self._keep_remote_files = keep_remote_files
         self._profile = profile
-        self._daemon_token: str | None = None
         self._auth_token = (
             auth_token if auth_token is not None else secrets.token_urlsafe(32)
         )
@@ -897,7 +1176,7 @@ class SSHClient:
             "backend": ssh_backend,
             "max_sessions": ssh_max_sessions,
             "proxy_url": ssh_proxy_url,
-            "verbose": True,
+            "verbose": verbose_from_env(),
         }
         self._role_runners: dict[str, SSHRunner] = {}
 
@@ -924,8 +1203,12 @@ class SSHClient:
         self._remote_setup_done = False
         self._remote_work_dir: str | None = None
         self._remote_virtuoso_setup_path: str | None = None
+        self._replaced_setup_port: int | None = None
         self._remote_identity_path: str | None = None
         self._daemon_endpoint_hostname: str | None = None
+        self._daemon_token: str | None = None
+        self._daemon_token_from_cache = False
+        self._tunnel_endpoint: tuple[int, int, int | None] | None = None
 
     def _new_role_runner(
         self,
@@ -972,6 +1255,9 @@ class SSHClient:
         keep_remote_files: bool = False,
         profile: str | None = None,
         allow_remote_bind: bool | None = None,
+        selected_port: int | None = None,
+        read_selection: bool = True,
+        replace_setup: bool = False,
         create_auth_token: bool = True,
     ) -> "SSHClient":
         """Create from VB_* environment variables.
@@ -980,12 +1266,17 @@ class SSHClient:
         etc.  Otherwise resolves a profile binding before falling back to the
         default unsuffixed variables.
         """
-        profile = resolve_profile(profile)
         load_vb_env()
+        profile = resolve_profile(profile)
 
         suffix = f"_{profile}" if profile else ""
 
-        roles = remote_host_roles_from_os(profile, load=False)
+        auto_sessions = os.getenv(f"VB_AUTO_SESSIONS{suffix}", "0").strip()
+        if auto_sessions not in ("", "0", "1"):
+            raise ValueError(f"VB_AUTO_SESSIONS{suffix} must be 0 or 1")
+        discover_instances = auto_sessions == "1"
+
+        roles = remote_host_roles_from_os(profile, load=False, resolve=False)
         remote_host = roles.legacy_host or roles.daemon_host
         if not remote_host or not roles.daemon_host or not roles.deploy_host:
             raise RuntimeError(
@@ -997,15 +1288,22 @@ class SSHClient:
         remote_user = roles.remote_user
         jump_host = roles.jump_host
         jump_user = roles.jump_user
-        backend_env = ssh_backend_env_from_os(profile)
-        ssh_proxy_url = ssh_proxy_url_from_os(profile)
+        backend_env = ssh_backend_env_from_os(profile, load=False, resolve=False)
+        ssh_proxy_url = ssh_proxy_url_from_os(profile, load=False, resolve=False)
 
         # Port
         from virtuoso_bridge.virtuoso.basic.bridge import _default_remote_port
-        try:
-            port = int(os.getenv(f"VB_REMOTE_PORT{suffix}", "").strip() or _default_remote_port(remote_user))
-        except (ValueError, TypeError):
-            port = _default_remote_port(remote_user)
+        configured_port = os.getenv(f"VB_REMOTE_PORT{suffix}", "").strip()
+        legacy_port = int(configured_port) if configured_port else None
+        if legacy_port is not None and not 1 <= legacy_port <= 65535:
+            raise ValueError(f"VB_REMOTE_PORT{suffix} must be between 1 and 65535")
+        if selected_port is not None and not 1 <= selected_port <= 65535:
+            raise ValueError(f"VB_REMOTE_PORT{suffix} must be between 1 and 65535")
+        port = selected_port or legacy_port or _default_remote_port(remote_user)
+        from virtuoso_bridge.instance_discovery import validate_selector
+        expected_work_dir = os.getenv(f"VB_REMOTE_WORK_DIR{suffix}", "").strip()
+        if discover_instances:
+            validate_selector(expected_work_dir, selected_port)
 
         # Local port (defaults to remote port if not set)
         local_port_str = os.getenv(f"VB_LOCAL_PORT{suffix}", "").strip()
@@ -1029,7 +1327,7 @@ class SSHClient:
                     or port != daemon_auth.PROJECT_PORTS[profile] or local_port != port + 2
                     or os.getenv(f"VB_DISPLAY{suffix}") not in (":1", ":1.0")):
                 raise daemon_auth.DaemonTokenError("Project requires its fixed SSH endpoint and DISPLAY")
-        if local_port is None:
+        if local_port is None and not discover_instances:
             # Preserve a previously auto-switched local port only when the
             # saved tunnel identity still matches every connection endpoint.
             # This avoids both needless second tunnels and host A -> host B
@@ -1057,7 +1355,10 @@ class SSHClient:
                 if 1 <= candidate <= 65535:
                     local_port = candidate
 
-        return cls(
+        selection = _read_selection(profile) if read_selection and discover_instances else {}
+        if selected_port is None or selection.get("port") == selected_port:
+            port = selection.get("port", port)
+        client = cls(
             remote_host=remote_host,
             remote_user=remote_user,
             port=port,
@@ -1075,7 +1376,16 @@ class SSHClient:
             deploy_host=roles.deploy_host,
             gui_host=roles.gui_host,
             spectre_host=roles.spectre_host,
+            listen_all=os.getenv(f"VB_DAEMON_LISTEN_ALL{suffix}", "").strip() == "1",
+            discover_instances=discover_instances,
+            selected_port=selected_port,
+            expected_work_dir=expected_work_dir if discover_instances else "",
+            shared_setup=os.getenv(f"VB_DAEMON_SETUP{suffix}", "").strip() if discover_instances else "",
+            replace_setup=replace_setup,
         )
+        client.instance_record = selection.get("record")
+        client._legacy_port = legacy_port
+        return client
 
     # -- properties ---------------------------------------------------------
 
@@ -1090,6 +1400,33 @@ class SSHClient:
         if _is_localhost(self._remote_host):
             return self._port
         return self._local_port
+
+
+    @property
+    def remote_port(self) -> int:
+        """Port used by the bridge daemon on the remote endpoint."""
+        return self._port
+
+
+    @property
+    def expected_work_dir(self) -> str:
+        return self._expected_work_dir
+
+    @property
+    def selected_port(self) -> int | None:
+        return self._selected_port
+
+    @property
+    def remote_user(self) -> str | None:
+        return self._remote_user
+
+    @property
+    def jump_host(self) -> str | None:
+        return self._jump_host
+
+    @property
+    def ssh_backend(self) -> str:
+        return self._ssh_runner.backend if self._ssh_runner is not None else "local"
 
     @property
     def remote_host(self) -> str:
@@ -1165,6 +1502,15 @@ class SSHClient:
         return self._compat_setup_path
 
     @property
+    def replaced_setup_port(self) -> int | None:
+        """Port of the setup file this deployment replaced, when it differed."""
+        return self._replaced_setup_port
+
+    @property
+    def identity_path(self) -> str | None:
+        return self._remote_identity_path
+
+    @property
     def auth_token(self) -> str:
         return self._auth_token
 
@@ -1172,20 +1518,55 @@ class SSHClient:
     def request_state_path(self) -> str | None:
         return self._request_state_path
 
+    def remote_cache_path(self) -> Path | None:
+        """Local cache of this daemon's token and verified identity (remote only)."""
+        if self._ssh_runner is None or _profile_signing_enabled(self._profile):
+            return None
+        return daemon_auth.remote_cache_path(self._daemon_host, self._remote_user)
+
     @property
-    def identity_path(self) -> str | None:
-        return self._remote_identity_path
+    def daemon_token_from_cache(self) -> bool:
+        """Whether the current token came from the local cache, not over SSH."""
+        return self._daemon_token_from_cache
+
+    def refresh_daemon_token(self) -> str | None:
+        """Drop the cached token and identity, then fetch the token over SSH."""
+        cache = self.remote_cache_path()
+        if cache is not None:
+            daemon_auth.update_remote_cache(cache, token=None, verified=None)
+        self._daemon_token = None
+        self._daemon_token_from_cache = False
+        return self.ensure_daemon_token()
+
+    def _adopt_fetched_token(self, token: str) -> str:
+        self._daemon_token = token
+        self._daemon_token_from_cache = False
+        cache = self.remote_cache_path()
+        if cache is not None:
+            daemon_auth.update_remote_cache(cache, token=token)
+        return token
+
+    def read_daemon_token(self) -> str | None:
+        """Read the existing credential without provisioning or cache writes."""
+        if _profile_signing_enabled(self._profile):
+            return _read_profile_signing_token(self, self._profile, timeout=self._timeout)
+        if self._ssh_runner is None:
+            return daemon_auth.read_local_token()
+        result = self._ssh_runner.run_command("cat ~/.virtuoso-bridge/bridge_token 2>/dev/null")
+        token = result.stdout.strip() if result.returncode == 0 else None
+        return token.lower() if daemon_auth.is_valid_token(token) else None
+
 
     @property
     def is_tunnel_alive(self) -> bool:
         if self._ssh_runner is None:
             return False
-        return self._ssh_runner.is_tunnel_alive
+        return self._active_tunnel_matches()
 
     # -- remote deployment --------------------------------------------------
 
     def _detect_remote_python(
-        self, runner: SSHRunner | None = None, *, _budget: _TimeoutBudget | None = None
+        self, runner: SSHRunner | None = None, *, timeout: float | None = None, _budget: _TimeoutBudget | None = None
     ) -> tuple[str, int, int]:
         # Try Cadence-bundled Python 3.9+ first (IC23.1+), then system python3,
         # then generic python, then python2.7.
@@ -1199,7 +1580,7 @@ class SSHClient:
             'echo "CMD:NONE"'
         )
         runner = runner or self._require_runner()
-        budget = _budget or _TimeoutBudget.start(None, self._timeout)
+        budget = _budget or _TimeoutBudget.start(timeout, self._timeout)
         result = runner.run_command(
             detect_cmd,
             timeout=budget.remaining("detect-remote-python"),
@@ -1232,7 +1613,7 @@ class SSHClient:
             if result.returncode != 0:
                 details += f". SSH return code: {result.returncode}"
             raise RuntimeError(
-                f"No Python interpreter found on {self._daemon_host} (daemon host). "
+                f"No Python interpreter found on {getattr(runner, 'host', self._daemon_host)}. "
                 f"{details}"
             )
         logger.info("Detected remote Python: %s (version %d.%d)", python_cmd, python_major, python_minor)
@@ -1257,6 +1638,10 @@ class SSHClient:
 
         runner = self._require_deployment_runner()
         daemon_runner = self._require_runner()
+        if self._discover_instances:
+            python_cmd, python_major, _ = self._detect_remote_python()
+            self._publish_generated_setup(runner, python_cmd, python_major)
+            return
         budget = _budget or _TimeoutBudget.start(timeout, self._timeout)
         if project:
             self.ensure_daemon_token(timeout=budget.remaining("private signing"))
@@ -1283,6 +1668,9 @@ class SSHClient:
         daemon_local = _find_ramic_bridge_daemon(
             3 if python_major >= 3 else 2
         )
+        recovery_local = _find_ramic_helper("ramic_request_recovery.py")
+        owner_local = _find_ramic_helper("ramic_owner.py")
+        registry_local = _find_ramic_helper("ramic_registry.py")
         il_local = _find_ramic_bridge_il()
         daemon_filename = daemon_local.name
         daemon_text = _canonical_resource_text(daemon_local)
@@ -1302,10 +1690,11 @@ class SSHClient:
                 raise RuntimeError("Project requires Python 3 and loopback-only private deployment")
             self._remote_work_dir = daemon_auth.project_directory(self._profile)
         else:
+            scratch_root = resolve_remote_scratch_root(runner)
             self._remote_work_dir = default_virtuoso_bridge_dir(
                 remote_username,
                 _profiled_bridge_leaf(self._profile),
-                resolve_client_id(self._profile),
+                resolve_client_id(self._profile), root=scratch_root,
             )
 
         daemon_stem, daemon_suffix = os.path.splitext(daemon_filename)
@@ -1319,9 +1708,12 @@ class SSHClient:
         remote_request_state = f"{self._remote_work_dir}/request-status.json"
         remote_identity = f"{self._remote_work_dir}/daemon_identity.txt"
 
+        remote_recovery = f"{self._remote_work_dir}/{recovery_local.name}"
+        remote_owner = f"{self._remote_work_dir}/{owner_local.name}"
         if project:
             paths = (remote_daemon, remote_il, remote_setup, remote_compat_setup,
-                     remote_token)
+                     remote_token, remote_recovery, remote_owner,
+                     f"{self._remote_work_dir}/ramic_registry.py", f"{self._remote_work_dir}/ramic_paths.py")
             root = shlex.quote(self._remote_work_dir)
             logs = "/home/userone/ic_work/" + self._profile.split("_")[-1] + "_work/work/logs"
             check = runner.run_command(
@@ -1341,17 +1733,28 @@ class SSHClient:
         logger.info("Creating remote directory: %s", self._remote_work_dir)
         quoted_work_dir = shlex.quote(self._remote_work_dir)
         mkdir_result = runner.run_command(
-            f"if [ -L {quoted_work_dir} ]; then exit 41; fi; "
+            (f"if [ -L {quoted_work_dir} ]; then exit 41; fi; "
             f"if [ -e {quoted_work_dir} ] && [ ! -d {quoted_work_dir} ]; then exit 42; fi; "
             f"mkdir -p {quoted_work_dir} || exit 42; "
             f"owner=$(stat -c %u -- {quoted_work_dir}) || exit 43; "
             f"[ \"$owner\" = \"$(id -u)\" ] || exit 44; "
-            f"chmod 700 {quoted_work_dir}",
+            f"chmod 700 {quoted_work_dir}" if project else
+             private_dir_shell_prelude("bridge")
+            + "".join(
+                f"vb_ensure_dir {shlex.quote(directory)} || exit $?\n"
+                for directory in private_dirs_below(scratch_root, self._remote_work_dir)
+            )
+            + f"rm -f {shlex.quote(remote_identity)}\n"
+            ),
             timeout=budget.remaining("create-remote-bridge-directory"),
             retry_transport_errors=False,
         )
         if mkdir_result.returncode != 0:
-            raise RuntimeError(f"Failed to create remote directory: {mkdir_result.stderr.strip()}")
+            raise RuntimeError(
+                f"Refusing to deploy the bridge into {self._remote_work_dir}: "
+                f"{mkdir_result.stderr.strip() or f'exit status {mkdir_result.returncode}'}. "
+                f"Set {REMOTE_SCRATCH_ROOT_ENV} to a directory only you can write."
+            )
 
         logger.info("Uploading daemon script (%s) to %s", daemon_filename, remote_daemon)
         up = runner.upload_text(
@@ -1362,6 +1765,18 @@ class SSHClient:
         )
         if up.returncode != 0:
             raise RuntimeError(f"Failed to upload daemon: {up.stderr.strip()}")
+
+        helpers = (recovery_local, owner_local, registry_local, _find_ramic_helper("ramic_paths.py"))
+        helper_paths = []
+        for helper in helpers:
+            remote_path = f"{self._remote_work_dir}/{helper.name}"
+            helper_paths.append(remote_path)
+            up = runner.upload_text(
+                helper.read_text(encoding="ascii"), remote_path,
+                timeout=budget.remaining("upload-daemon-helper"), retry_transport_errors=False,
+            )
+            if up.returncode != 0:
+                raise RuntimeError(f"Failed to upload {helper.name}: {up.stderr.strip()}")
 
         logger.info("Uploading IL script to %s", remote_il)
         up = runner.upload_text(
@@ -1402,11 +1817,14 @@ class SSHClient:
             auth_token_path=remote_token,
             request_state_path=remote_request_state,
             allow_remote_bind=self._allow_remote_bind,
-            profile=self._profile,
+            profile=self._profile, listen_all=self._listen_all,
         )
         if not setup_content.endswith("\n"):
             setup_content += "\n"
         setup_sha256 = _sha256_bytes(setup_content.encode("utf-8"))
+        if not project:
+            previous = runner.run_command(f"cat {shlex.quote(remote_compat_setup)} 2>/dev/null || true")
+            self._note_replaced_setup(remote_compat_setup, previous.stdout if previous.returncode == 0 else "")
         logger.info("Uploading setup script to %s", remote_setup)
         up = runner.upload_text(
             setup_content,
@@ -1427,7 +1845,8 @@ class SSHClient:
                 f"Failed to upload compatible setup script: {compat_up.stderr.strip()}"
             )
         permissions_result = runner.run_command(
-            "chmod 700 {work_dir} && chmod 600 {daemon} {il} {setup} {compat_setup} {token}".format(
+            "chmod 700 {work_dir} && chmod 600 {daemon} {il} {setup} {compat_setup} {token} {helpers}".format(
+                helpers=" ".join(map(shlex.quote, helper_paths)),
                 work_dir=shlex.quote(self._remote_work_dir),
                 daemon=shlex.quote(remote_daemon),
                 il=shlex.quote(remote_il),
@@ -1445,6 +1864,8 @@ class SSHClient:
             )
 
         for label, remote_path, expected_sha256 in (
+            *((h.name, path, _sha256_bytes(h.read_text(encoding="ascii").encode("ascii")))
+              for h, path in zip(helpers, helper_paths)),
             ("daemon", remote_daemon, daemon_sha256),
             ("SKILL bridge", remote_il, il_sha256),
             ("setup", remote_setup, setup_sha256),
@@ -1475,6 +1896,8 @@ class SSHClient:
         # from both the CIW and the host where ipcBeginProcess launches Python.
         visibility_checks = [
             ("daemon", daemon_runner, remote_daemon),
+            ("daemon recovery helper", daemon_runner, remote_recovery),
+            ("daemon owner helper", daemon_runner, remote_owner),
             ("GUI", self.gui_runner, remote_setup),
             ("daemon", daemon_runner, remote_token),
             ("GUI", self.gui_runner, remote_il),
@@ -1507,6 +1930,17 @@ class SSHClient:
         self._remote_identity_path = remote_identity
         logger.info("Remote setup complete; setup script at %s (using %s)", remote_setup, python_cmd)
 
+    def _note_replaced_setup(self, path: str, previous: str) -> None:
+        # Two configurations sharing a profile deploy to the same directory;
+        # a .cdsinit that loads this file follows whichever started last.
+        old_port = _setup_port(previous)
+        self._replaced_setup_port = old_port if old_port not in (None, self._port) else None
+        if self._replaced_setup_port is not None:
+            logger.warning(
+                "Replacing %s, which started the daemon on port %d, with port %d",
+                path, old_port, self._port,
+            )
+
     def ensure_local_setup(self) -> None:
         """Generate virtuoso_setup.il locally (no SSH needed)."""
         if daemon_auth.project_profile(self._profile):
@@ -1514,10 +1948,17 @@ class SSHClient:
         if self._remote_setup_done:
             return
 
+        if self._discover_instances:
+            self._publish_generated_setup(None, sys.executable, sys.version_info[0])
+            return
+
         python_cmd = sys.executable
         python_major = sys.version_info[0]
 
         daemon_local = _find_ramic_bridge_daemon(python_major)
+        recovery_local = _find_ramic_helper("ramic_request_recovery.py")
+        owner_local = _find_ramic_helper("ramic_owner.py")
+        registry_local = _find_ramic_helper("ramic_registry.py")
         il_local = _find_ramic_bridge_il()
         daemon_text = _canonical_resource_text(daemon_local)
         il_text = _canonical_resource_text(il_local)
@@ -1528,11 +1969,11 @@ class SSHClient:
         )
 
         # Determine local work directory
-        if self._profile:
+        if self._profile and not self._discover_instances:
             work_dir = state_dir() / f"local_{self._profile}"
         else:
             work_dir = state_dir() / "local"
-        work_dir.mkdir(parents=True, exist_ok=True)
+        work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
         # Copy daemon and IL files into the work directory
         local_daemon = work_dir / (
@@ -1546,6 +1987,12 @@ class SSHClient:
         local_identity = work_dir / "daemon_identity.txt"
 
         local_daemon.write_bytes(daemon_text.encode("utf-8"))
+        local_recovery = work_dir / recovery_local.name
+        local_owner = work_dir / owner_local.name
+        shutil.copy2(recovery_local, local_recovery)
+        shutil.copy2(owner_local, local_owner)
+        shutil.copy2(registry_local, work_dir / registry_local.name)
+        shutil.copy2(_find_ramic_helper("ramic_paths.py"), work_dir / "ramic_paths.py")
 
         local_il.write_bytes(il_text.encode("utf-8"))
 
@@ -1566,6 +2013,11 @@ class SSHClient:
             request_state_path=str(local_request_state),
             allow_remote_bind=self._allow_remote_bind,
             profile=self._profile,
+            listen_all=self._listen_all,
+        )
+        self._note_replaced_setup(
+            str(local_compat_setup),
+            local_compat_setup.read_text(encoding="utf-8") if local_compat_setup.is_file() else "",
         )
         if not setup_content.endswith("\n"):
             setup_content += "\n"
@@ -2096,49 +2548,155 @@ class SSHClient:
         except (TypeError, ValueError):
             return False
 
-    def ensure_tunnel(
-        self,
-        timeout: float | None = None,
-        *,
-        _budget: _TimeoutBudget | None = None,
-    ) -> None:
-        """Ensure SSH tunnel is running, auto-retry on port conflict."""
-        if _is_localhost(self._remote_host):
+    def allow_setup_replacement(self) -> None:
+        """Authorize this operation to replace the generated account bundle."""
+        if self._shared_setup:
+            raise ValueError("--replace-setup cannot replace VB_DAEMON_SETUP; install a new versioned bundle")
+        self._replace_setup = True
+
+    def _publish_generated_setup(self, runner: SSHRunner | None, python: str, major: int) -> None:
+        if self._shared_setup:
+            raise ValueError("Shared installation is never overwritten by the client")
+        root = instance_scratch_root(runner) if runner is not None else str(state_dir())
+        destination = root + ("/daemon" if runner is not None else "/local")
+        daemon = "ramic_bridge_daemon_3.py" if major >= 3 else "ramic_bridge_daemon_27.py"
+        names = ("ramic_bridge.il", "ramic_bridge_daemon_3.py", "ramic_bridge_daemon_27.py",
+                 "ramic_owner.py", "ramic_request_recovery.py", "ramic_registry.py", "ramic_paths.py")
+        files = {name: _find_ramic_helper(name).read_text(encoding="utf-8") for name in names}
+        files["virtuoso_setup.il"] = _generate_virtuoso_setup_il(
+            destination + "/" + daemon, destination + "/ramic_bridge.il", python,
+            port=0, scratch_root=self._instance_root(),
+            listen_all=self._listen_all)
+        if self._listen_all:
+            print("[warning] Generated account bootstrap will listen on all interfaces for future CIWs; "
+                  "authentication remains mandatory. Existing differing files require --replace-setup.", flush=True)
+        if self._replace_setup:
+            print(f"[setup] Explicit replacement authorized for {destination!r}; old bundle will be retained.", flush=True)
+        if runner is None:
+            from virtuoso_bridge.virtuoso.basic.resources.ramic_deploy import publish
+            result = publish(destination, files, self._replace_setup)
+        else:
+            publisher_python = (python if runner is self._ssh_runner
+                                else self._detect_remote_python(runner)[0])
+            payload = json.dumps(dict(destination=destination, files=files, replace=self._replace_setup))
+            source = _ramic_script("ramic_deploy.py")
+            # Pipe trusted content directly to the publisher. No upload or
+            # cleanup traverses an unverified remote pathname.
+            marker = "VB_BUNDLE_" + uuid.uuid4().hex
+            published = runner.run_command(
+                shlex.quote(publisher_python) + " -c " + shlex.quote(source)
+                + " <<'" + marker + "'\n" + payload + "\n" + marker + "\n", timeout=30)
+            if published.returncode:
+                raise RuntimeError(published.stderr.strip() or "Account bundle publication failed")
+            result = json.loads(published.stdout)
+            for role_runner in (self._require_runner(), self.gui_runner):
+                if role_runner is not runner:
+                    setup = destination + "/virtuoso_setup.il"
+                    visible = (os.access(setup, os.R_OK) if role_runner is None else
+                               role_runner.run_command("test -r " + shlex.quote(setup), timeout=10).returncode == 0)
+                    if not visible:
+                        raise RuntimeError("Generated setup is not visible on all configured hosts: " + destination)
+        if result.get("backup"):
+            from virtuoso_bridge.instance_discovery import display_text
+            print("[setup] Previous bundle retained at " + display_text(result["backup"]), flush=True)
+        for warning in result.get("warnings", []):
+            from virtuoso_bridge.instance_discovery import display_text
+            print("[setup] " + display_text(warning), flush=True)
+        self._remote_work_dir = destination
+        self._remote_virtuoso_setup_path = destination + "/virtuoso_setup.il"
+        self._remote_identity_path = None
+        self._remote_setup_done = True
+
+    # -- SSH tunnel (delegated to SSHRunner) ----------------------------------
+
+    def _adopt_saved_tunnel(self, local_port: int) -> bool:
+        """Adopt only a live tunnel whose saved endpoints exactly match."""
+        state = self.read_state(self._profile, target=self.target) or {}
+        if state and not self._saved_tunnel_identity_matches(state):
+            if daemon_auth.project_profile(self._profile) or "profile" in state or "profile_config" in state:
+                raise RuntimeError(
+                    f"Refusing to reuse reachable localhost:{local_port}: "
+                    "the saved tunnel identity does not match this profile."
+                )
+            # Anonymous legacy listeners cannot be adopted as a managed profile.
+            return False
+        saved_host = str(state.get("daemon_host") or state.get("remote_host") or "")
+        expected_host = self._daemon_host.strip().rstrip(".").lower()
+        saved_remote_port = state.get("remote_port")
+        try:
+            endpoints_match = (
+                state.get("mode") == "remote"
+                and int(state.get("port")) == local_port
+                and int(saved_remote_port) == self._port
+                and saved_host.strip().rstrip(".").lower() == expected_host
+            )
+        except (TypeError, ValueError):
+            endpoints_match = False
+        pid = state.get("tunnel_pid")
+        if not endpoints_match or not _pid_is_alive(pid):
+            return False
+        saved_identity = state.get("tunnel_identity")
+        if saved_identity is not None and not _saved_tunnel_pid_matches(pid, saved_identity):
+            return False
+        if not SSHRunner.can_reach_port(local_port):
+            return False
+        runner = self._require_runner()
+        runner.tunnel_pid = int(pid)
+        if hasattr(runner, "tunnel_identity"):
+            runner.tunnel_identity = saved_identity
+        if hasattr(runner, "_tunnel_ports"):
+            runner._tunnel_ports = (local_port, self._port)
+        self._tunnel_endpoint = (local_port, self._port, int(pid))
+        return True
+
+    def _active_tunnel_matches(self) -> bool:
+        runner = self._require_runner()
+        return runner.is_tunnel_alive and self._tunnel_endpoint == (
+            self._local_port, self._port, runner.tunnel_pid)
+
+    def _select_local_port(self, local_port: int) -> None:
+        if local_port == self._local_port:
             return
+        logger.info("Local port %d was busy, using port %d", self._local_port, local_port)
+        print(f"[port] {self._local_port} busy, auto-switched to {local_port}", flush=True)
+        self._local_port = local_port
+        _update_env_file(_profiled_env_key("VB_LOCAL_PORT", self._profile), str(local_port))
+
+    def ensure_tunnel(self, timeout: float | None = None, *, _budget: _TimeoutBudget | None = None) -> bool:
+        """Ensure SSH tunnel is running, auto-retry on port conflict.
+
+        Returns True when this call spawned a new port-forwarding process,
+        or False when local mode / an already-running / adopted forward is used.
+        """
+        if _is_localhost(self._remote_host):
+            return False
+        relevant_paths = {_state_file(self._profile, self.target), _selection_file(self._profile),
+                          *_legacy_state_files(self._profile)}
+        unsafe = [item for item in self.inspect_states(self._profile)
+                  if item.get("error") and Path(item["path"]) in relevant_paths]
+        if unsafe:
+            raise RetainedTunnelStateError(
+                "Cannot reconcile retained tunnel state at %r; use status --inspect-state "
+                "before starting another forward" % unsafe[0]["path"])
         runner = self._require_runner()
         budget = _budget or _TimeoutBudget.start(timeout, self._timeout)
         if runner.is_tunnel_alive:
-            return
-        state = self.read_state(self._profile)
-        if SSHRunner.can_reach_port(self._local_port) and state:
-            if not self._saved_tunnel_identity_matches(state):
-                raise RuntimeError(
-                    f"Refusing to reuse reachable localhost:{self._local_port}: "
-                    "the saved tunnel identity does not match this profile. "
-                    "Stop the old profile tunnel or choose another VB_LOCAL_PORT."
-                )
-            try:
-                tunnel_pid = int(state.get("tunnel_pid"))
-            except (AttributeError, TypeError, ValueError):
-                tunnel_pid = 0
-            if tunnel_pid <= 0:
-                raise RuntimeError(
-                    f"Refusing to reuse reachable localhost:{self._local_port}: "
-                    "the owning tunnel PID is unavailable."
-                )
-            runner.tunnel_pid = tunnel_pid
-            if not runner.is_tunnel_alive:
-                raise RuntimeError(
-                    f"Refusing to reuse reachable localhost:{self._local_port}: "
-                    "the saved tunnel process is no longer alive."
-                )
-            return
+            if self._active_tunnel_matches():
+                return False
+            # Leave the old forward alive for its users, but do not reuse or
+            # stop it after this client selects another daemon.
+            runner.detach_port_forward()
+            self._tunnel_endpoint = None
 
         max_attempts = 1 if daemon_auth.project_profile(self._profile) else 10
         local_port = self._local_port
         for attempt in range(max_attempts):
             budget.remaining("start-ssh-tunnel")
             if SSHRunner.can_reach_port(local_port):
+                if self._adopt_saved_tunnel(local_port):
+                    self._select_local_port(local_port)
+                    return False
+                logger.info("Local port %d is held by an unknown listener", local_port)
                 local_port += 1
                 continue
             settle = _TUNNEL_STARTUP_SETTLE_SECONDS
@@ -2147,24 +2705,32 @@ class SSHClient:
             settle = min(settle, budget.remaining("start-ssh-tunnel"))
             proc = runner.start_port_forward(local_port, settle=settle, remote_port=self._port)
             if proc is None:
-                # Reusing existing tunnel
-                self._local_port = local_port
-                return
+                if self._adopt_saved_tunnel(local_port):
+                    self._select_local_port(local_port)
+                    return False
+                logger.info("Local port %d became occupied by an unknown listener", local_port)
+                local_port += 1
+                continue
             if proc.poll() is None:
                 # Tunnel running
-                if local_port != self._local_port:
-                    logger.info("Local port %d was busy, using port %d", self._local_port, local_port)
-                    print(f"[port] {self._local_port} busy, auto-switched to {local_port}", file=sys.stderr, flush=True)
-                    self._local_port = local_port
-                    _update_env_file(_profiled_env_key("VB_LOCAL_PORT", self._profile), str(local_port))
+                self._select_local_port(local_port)
+                self._tunnel_endpoint = (local_port, self._port, runner.tunnel_pid)
                 logger.info(
                     "SSH tunnel established (PID %d): localhost:%d -> %s:localhost:%d",
                     proc.pid, local_port, self._remote_host, self._port,
                 )
-                return
+                return True
             # Failed
-            stderr = proc.stderr
-            err_msg = stderr.read().decode("utf-8", errors="ignore") if stderr else ""
+            stderr = getattr(proc, "stderr", None)
+            err_msg = ""
+            if stderr is not None:
+                try:
+                    raw = stderr.read()
+                    err_msg = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)
+                except (OSError, ValueError):
+                    err_msg = ""
+            if not err_msg:
+                err_msg = getattr(runner, "_last_tunnel_stderr", "") or ""
             if "address already in use" in err_msg.lower() or "cannot listen" in err_msg.lower():
                 logger.info("Local port %d in use, trying %d", local_port, local_port + 1)
                 local_port += 1
@@ -2199,34 +2765,452 @@ class SSHClient:
                 state["started_at"] = time.time()
             state["tunnel_pid"] = tunnel_pid
             state["profile_config"] = dict(state.get("profile_config") or {}, local_port=self._local_port)
-            _atomic_write_json(_state_file(self._profile), state)
+            target = None if daemon_auth.project_profile(self._profile) else self.target
+            _atomic_write_json(_state_file(self._profile, target), state)
         return {"connected": True, "port": state.get("port"), "deployment_changed": False}
 
+    def _instance_root(self) -> str:
+        from virtuoso_bridge.instance_discovery import DiscoveryError
+        if self._ssh_runner is not None:
+            return instance_scratch_root(self._ssh_runner)
+        if not sys.platform.startswith("linux") or not Path("/proc/self/fd").is_dir():
+            raise DiscoveryError("Local instance discovery requires Linux with /proc/self/fd; "
+                                 "set VB_REMOTE_HOST to the Linux daemon host. Spectre is independent.")
+        from virtuoso_bridge.virtuoso.basic.resources.ramic_registry import expand_root
+        local_root = instance_scratch_root()
+        if local_root == "~":
+            local_root = "~/"
+        return expand_root(local_root).rstrip("/") or "/"
+
+    def list_instances(self, *, timeout: float | None = None) -> list[dict]:
+        """Read live records without changing allocation, credentials or selection."""
+        from virtuoso_bridge.instance_discovery import DiscoveryError, validate_record
+        deadline = time.monotonic() + (timeout if timeout is not None else self._timeout)
+        root = self._instance_root()
+        if self._ssh_runner is None:
+            from virtuoso_bridge.virtuoso.basic.resources.ramic_registry import discover
+            try:
+                rows = discover(root=root, read_only=True)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise DiscoveryError("Cannot read instance registry at %r: %s" % (root, exc)) from exc
+        else:
+            if deadline <= time.monotonic():
+                raise TimeoutError("Instance discovery deadline expired")
+            python, _, _ = self._detect_remote_python(self._ssh_runner, timeout=deadline - time.monotonic())
+            source = _ramic_script("ramic_registry.py")
+            args = ["--scratch-root", root, "--read-only"]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Instance discovery deadline expired")
+            result = self._ssh_runner.run_command(
+                shlex.quote(python) + " -c " + shlex.quote(source) + " " + shlex.join(args),
+                timeout=remaining)
+            if result.returncode:
+                raise DiscoveryError("Cannot read instance registry over SSH at %r: %s" % (root, result.stderr.strip()))
+            try:
+                rows = json.loads(result.stdout)
+                if not isinstance(rows, list):
+                    raise ValueError("expected instance list")
+            except ValueError as exc:
+                raise DiscoveryError("Invalid instance registry response") from exc
+        try:
+            for row in rows:
+                validate_record(row)
+        except ValueError as exc:
+            raise DiscoveryError("Invalid instance registry response: " + str(exc)) from exc
+        return rows
+
+    def discover_instance(self, *, provision: bool = True) -> None:
+        from virtuoso_bridge.instance_discovery import InstanceSelectionError, validate_selector
+        validate_selector(self._expected_work_dir, self._selected_port)
+        rows = self.list_instances()
+        record = self.select_record(rows)
+        if record is None:
+            if self.use_legacy_endpoint(rows):
+                return
+            if not provision:
+                raise InstanceSelectionError("No valid Virtuoso instance found; run virtuoso-bridge start for setup instructions")
+            if self._shared_setup:
+                self._remote_virtuoso_setup_path = self._shared_setup
+            elif self._ssh_runner is None:
+                self.ensure_local_setup()
+            else:
+                self.ensure_remote_setup()
+            raise InstanceSelectionError(
+                'No valid Virtuoso instance found under %r. Check the daemon RB_SCRATCH_ROOT / '
+                'VB_REMOTE_SCRATCH_ROOT and client root agree.\n'
+                'In the intended idle CIW, if a tracked daemon child exists, call RBStop() once '
+                'and wait for it to exit. Then load("%s"). '
+                'Add that load line to .cdsinit for future sessions.\n'
+                'Reconcile any uncertain outcome before another action. '
+                'Then run virtuoso-bridge start again with the original --env and profile options.'
+                % (self._instance_root(), self.setup_path))
+        self.instance_record = record
+        self._legacy_fallback = False
+        self._port = record["port"]
+        # A loaded instance needs no deployment, regeneration, or CIW reload.
+        self._remote_setup_done = True
+        self._remote_virtuoso_setup_path = self._shared_setup or None
+        self._daemon_token = self.refresh_daemon_token()
+
+    def use_legacy_endpoint(self, rows: list[dict]) -> bool:
+        """Use an old configured endpoint only after empty, successful discovery.
+
+        A saved automatic identity cannot silently downgrade to a blind endpoint.
+        This does not provision files or change the loaded CIW's configuration.
+        """
+        if (self.instance_record or self._selected_port is not None or self._legacy_port is None
+                or any(row["port"] == self._legacy_port for row in rows)):
+            return False
+        self._legacy_fallback = True
+        self._port = self._legacy_port
+        self._remote_setup_done = True
+        state = self.read_state(self._profile, target=self.target) or {}
+        self._remote_virtuoso_setup_path = state.get("setup_path")
+        self._remote_identity_path = state.get("identity_path")
+        self._daemon_token = None
+        return True
+
     def warm(self, timeout: int = 15) -> None:
-        """Full startup: remote setup + persistent shell + tunnel."""
+        """Full startup: discover, authenticate, and forward the selected instance."""
         budget = _TimeoutBudget.start(timeout, self._timeout)
-        if daemon_auth.project_profile(self._profile) and _is_localhost(self._remote_host):
-            raise RuntimeError("Project deployment requires SSH")
+        if self._discover_instances:
+            self.discover_instance()
         if _is_localhost(self._remote_host):
             self.ensure_local_setup()
             self._daemon_endpoint_hostname = socket.gethostname()
+            self._daemon_token = self.ensure_daemon_token()
+            self._verify_discovered_instance(timeout)
             self.save_state()
             return
+        spawned_tunnel = False
         try:
             self.ensure_remote_setup(_budget=budget)
+            if not self._daemon_token:
+                self._daemon_token = self.ensure_daemon_token(timeout=budget.remaining("daemon-token"))
             runners = {id(runner): runner for runner in self._role_runners.values()}
             for runner in runners.values():
                 if runner.persistent_shell_enabled:
                     runner.ensure_persistent_shell(_budget=budget)
             self._daemon_endpoint_hostname = self.probe_daemon_endpoint_hostname(timeout=budget.remaining("probe-daemon-host"))
-            self.ensure_tunnel(_budget=budget)
+            spawned_tunnel = bool(self.ensure_tunnel(_budget=budget))
+            self._verify_discovered_instance(timeout)
             self.save_state()
+            spawned_tunnel = False
         except Exception:
+            if spawned_tunnel and self._ssh_runner is not None:
+                try:
+                    self._ssh_runner.stop_port_forward()
+                except Exception:
+                    pass
+                self._tunnel_endpoint = None
             try:
                 self.close()
             except Exception:
                 pass
             raise
+
+    def reconcile_instance(self, timeout: int = 15) -> bool:
+        """Reconcile a vanished saved daemon before application transmission.
+
+        Only an explicit, bounded restart may adopt a replacement CIW daemon.
+        A project directory does not identify a process within that directory.
+        """
+        from virtuoso_bridge.instance_discovery import InstanceSelectionError, select_instance, validate_record
+        validate_record(self.instance_record)
+        rows = self.list_instances()
+        if self.instance_record in rows:
+            select_instance([self.instance_record], self._expected_work_dir, self._selected_port)
+            return False
+        raise InstanceSelectionError("Saved instance is no longer live. Use virtuoso-bridge sessions "
+                                     "and virtuoso-bridge start --port PORT to select explicitly.")
+
+    def select_record(self, rows: list[dict]) -> dict | None:
+        """Prefer a still-live saved choice while respecting exact selectors."""
+        from virtuoso_bridge.instance_discovery import InstanceSelectionError, select_instance
+        if self._selected_port is not None:
+            return select_instance(rows, self._expected_work_dir, self._selected_port)
+        saved = self.instance_record
+        if saved in rows and (self._selected_port is None or saved["port"] == self._selected_port):
+            match = select_instance([saved], self._expected_work_dir, self._legacy_port)
+            if match:
+                return match
+        if saved is not None:
+            raise InstanceSelectionError("Saved instance is no longer live or no longer matches. "
+                                         "Use sessions and start --port PORT to select explicitly.")
+        if self._selected_port is None and self._legacy_port is not None:
+            preferred = [row for row in rows if row["port"] == self._legacy_port]
+            if preferred:
+                return select_instance(preferred, self._expected_work_dir, self._legacy_port)
+            return None  # authenticate the configured endpoint; never migrate
+        return select_instance(rows, self._expected_work_dir, self._selected_port)
+
+    def connect_instance(self, record: dict, timeout: int = 15, *,
+                         setup_path: str | None = None, publish: bool = True) -> None:
+        """Authenticate an explicit record before publishing connection state."""
+        from virtuoso_bridge.instance_discovery import validate_record, select_instance
+        validate_record(record)
+        select_instance([record], self._expected_work_dir,
+                        self._selected_port if self._selected_port is not None else self._legacy_port)
+        self.instance_record = record
+        self._legacy_fallback = False
+        self._port = record["port"]
+        self._remote_setup_done = True
+        if setup_path is not None:
+            self._remote_virtuoso_setup_path = setup_path
+        self._daemon_token = self.read_daemon_token()
+        if not self._daemon_token:
+            raise daemon_auth.DaemonTokenError("Cannot read the private daemon credential")
+        spawned_tunnel = False
+        try:
+            if self._ssh_runner is not None:
+                spawned_tunnel = bool(self.ensure_tunnel())
+            self.verify_instance(timeout)
+            if publish:
+                self.save_state()
+            spawned_tunnel = False
+        except Exception:
+            if spawned_tunnel and self._ssh_runner is not None:
+                try:
+                    self._ssh_runner.stop_port_forward()
+                except Exception:
+                    pass
+                self._tunnel_endpoint = None
+            raise
+
+    def ciw_process_identity(self, record: dict, *, timeout: float = 10) -> str:
+        """Read the selected CIW's Linux birth identity without sending SKILL."""
+        from virtuoso_bridge.instance_discovery import validate_record
+        validate_record(record)
+        source = _find_ramic_helper("ramic_owner.py").read_text(encoding="ascii")
+        source += ("\nimport json\npid = %d\n"
+                   "identity = _identity(pid)\n"
+                   "assert identity and os.stat('/proc/%%d' %% pid).st_uid == os.geteuid()\n"
+                   "assert os.readlink('/proc/%%d/cwd' %% pid) == json.loads(%r)\n"
+                   "print(json.dumps([_boot_id(), identity]))\n"
+                   % (record["pid"], json.dumps(record["work_dir"], ensure_ascii=True)))
+        # PID, birth time and numeric UID belong to the GUI host. The same
+        # login may have a different UID (or a colliding PID) on the daemon host.
+        runner = self.gui_runner
+        if runner is not None:
+            deadline = time.monotonic() + timeout
+            python, _, _ = self._detect_remote_python(runner, timeout=timeout)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("CIW identity deadline expired")
+            result = runner.run_command(shlex.quote(python) + " -c " + shlex.quote(source), timeout=remaining)
+            if result.returncode:
+                raise RuntimeError("Cannot verify the original CIW process birth identity; restart refused")
+            value = json.loads(result.stdout)
+        else:
+            from virtuoso_bridge.virtuoso.basic.resources.ramic_owner import _boot_id, _identity
+            proc = Path("/proc") / str(record["pid"])
+            if proc.stat().st_uid != os.geteuid() or os.readlink(proc / "cwd") != record["work_dir"]:
+                raise RuntimeError("CIW ownership/directory differs from the selected record")
+            value = [_boot_id(), _identity(record["pid"])]
+        if not isinstance(value, list) or len(value) != 2 or not all(isinstance(v, str) and v for v in value):
+            raise RuntimeError("Cannot verify the original CIW process birth identity")
+        return ":".join(value)
+
+    def restart_instance(self, timeout: int = 30) -> None:
+        """Restart the authenticated saved CIW once, then follow only its child."""
+        from virtuoso_bridge.instance_discovery import InstanceSelectionError, validate_record
+        from virtuoso_bridge.models import ExecutionStatus
+        from virtuoso_bridge.virtuoso.basic.bridge import VirtuosoClient
+        if not self._discover_instances:
+            self._restart_legacy_instance(timeout)
+            return
+        if self.instance_record is None:
+            self.discover_instance(provision=False)
+            if self._legacy_fallback:
+                self._restart_legacy_instance(timeout)
+                return
+        original = dict(validate_record(self.instance_record))
+        if original not in self.list_instances():
+            raise InstanceSelectionError("Saved instance is no longer live; select explicitly before restart")
+        birth = self.ciw_process_identity(original)
+        self.connect_instance(original, min(timeout, 10), publish=False)
+        client = VirtuosoClient(host="127.0.0.1", port=self.port, tunnel=self,
+                                daemon_token=self._daemon_token, timeout=5, log_to_ciw=False)
+        client.use_current_selection()
+        caps = client._ensure_daemon_capabilities(time.monotonic() + 5)
+        if caps.get("lane", {}).get("state", "idle") != "idle":
+            raise RuntimeError("Selected CIW bridge lane is busy; restart refused")
+        if self.ciw_process_identity(original) != birth:
+            raise RuntimeError("Original CIW identity changed; restart refused")
+        deadline = time.monotonic() + timeout
+        # The reply precedes the timer. A dropped reply never permits replay.
+        result = client.execute_skill('hiRegTimer("RBSetPort(RBConfiguredPort)" 2)', timeout=5,
+                                      retry_connect=False)
+        details = "; ".join(result.errors) or result.output or "restart outcome unknown"
+        delay = 0.2
+        while time.monotonic() < deadline:
+            if self.ciw_process_identity(original, timeout=deadline - time.monotonic()) != birth:
+                raise RuntimeError("Original CIW exited or its PID was reused; retained restart evidence")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            rows = [row for row in self.list_instances(timeout=remaining)
+                    if all(row[key] == original[key] for key in ("pid", "uid", "user", "work_dir"))
+                    and row["instance"] != original["instance"]]
+            if len(rows) > 1:
+                raise RuntimeError("Multiple replacement children for the original CIW; restart unverified")
+            if rows:
+                fixed = self._selected_port if self._selected_port is not None else self._legacy_port
+                if fixed is not None and rows[0]["port"] != fixed:
+                    raise InstanceSelectionError("Restart changed the endpoint but the fixed-port "
+                                                 "selector no longer matches; inspect sessions and select explicitly")
+                runner = self._ssh_runner
+                retired = runner is None
+                if runner is not None and self._active_tunnel_matches():
+                    runner.stop_port_forward()
+                    retired = True
+                self.connect_instance(rows[0], max(1, int(deadline - time.monotonic())))
+                if retired and rows[0]["port"] != original["port"]:
+                    old_target = _tunnel_target(self._remote_user, self._daemon_host, original["port"])
+                    path = _state_file(self._profile, old_target)
+                    try:
+                        state = _validate_state(_read_private_json(path))
+                        if state.get("instance_record") == original:
+                            path.unlink()
+                    except FileNotFoundError:
+                        pass
+                    except (OSError, ValueError):
+                        logger.warning("Restart completed; inspect retained old state at %s", path)
+                return
+            time.sleep(min(delay, max(0, deadline - time.monotonic())))
+            delay = min(1.5, delay * 1.5)
+        raise RuntimeError("Restart was requested once but replacement was not authenticated before timeout; "
+                           "retain the saved selection and inspect sessions before any retry. "
+                           + (details if result.status != ExecutionStatus.SUCCESS else ""))
+
+    def _legacy_ciw_birth(self, pid: int, timeout: float) -> list:
+        """Bind an authenticated legacy PID to its actual owner and birth."""
+        if type(pid) is not int or pid <= 0:
+            raise RuntimeError("Legacy daemon did not report a usable authenticated CIW PID")
+        source = _find_ramic_helper("ramic_owner.py").read_text(encoding="ascii")
+        source += ("\nimport json\npid = %d\nidentity = _identity(pid)\n"
+                   "assert identity and os.stat('/proc/%%d' %% pid).st_uid == os.geteuid()\n"
+                   "print(json.dumps([_boot_id(), identity]))\n" % pid)
+        runner = self.gui_runner
+        if runner is None:
+            from virtuoso_bridge.virtuoso.basic.resources.ramic_owner import _boot_id, _identity
+            if Path("/proc", str(pid)).stat().st_uid != os.geteuid():
+                raise RuntimeError("Legacy CIW belongs to another account")
+            result = [_boot_id(), _identity(pid)]
+        else:
+            deadline = time.monotonic() + timeout
+            python, _, _ = self._detect_remote_python(runner, timeout=timeout)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Legacy CIW identity deadline expired")
+            reply = runner.run_command(shlex.quote(python) + " -c " + shlex.quote(source), timeout=remaining)
+            if reply.returncode:
+                raise RuntimeError("Cannot establish legacy CIW process identity; restart refused")
+            result = json.loads(reply.stdout)
+        if not isinstance(result, list) or len(result) != 2 or not all(result):
+            raise RuntimeError("Cannot establish legacy CIW process identity")
+        return result
+
+    def _restart_legacy_instance(self, timeout: float) -> None:
+        """Restart using the current loader/settings; retain the endpoint's paths.
+
+        Reloading a staged setup is a separate, explicit stop/wait/load action.
+        A restart never deploys files or applies edits to the client environment.
+        """
+        from virtuoso_bridge.virtuoso.basic.bridge import VirtuosoClient
+        deadline = time.monotonic() + timeout
+
+        state = self.read_state(self._profile, target=self.target) or {}
+        if self._remote_virtuoso_setup_path is None:
+            self._remote_virtuoso_setup_path = state.get("setup_path")
+        if self._remote_identity_path is None:
+            self._remote_identity_path = state.get("identity_path")
+
+        def remaining():
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise TimeoutError("Legacy restart outcome unconfirmed; retain state and do not replay the request")
+            return budget
+
+        self.ensure_tunnel()
+        client = VirtuosoClient(port=self.port, tunnel=self, daemon_token=self.read_daemon_token(), log_to_ciw=False)
+        client.use_current_selection()
+        caps = client._ensure_daemon_capabilities(deadline)
+        if caps.get("auth") != "on" or not caps.get("daemon_instance"):
+            raise RuntimeError("Legacy restart requires authenticated daemon identity")
+        if caps.get("lane", {}).get("state", "idle") != "idle":
+            raise RuntimeError("Selected CIW bridge lane is busy; restart refused")
+        pid = caps.get("virtuoso_pid")
+        birth = self._legacy_ciw_birth(pid, remaining())
+        # Same primitives as RBApplyPort, but no new-loader symbol is assumed.
+        # A unique function avoids replacing another pending timer's callback.
+        callback = "VBCompatRestart" + uuid.uuid4().hex
+        script = (
+            'procedure(%s(n) if(boundp(\'RBIpc) && RBIpc && RBIpc != \'unbound && ipcIsAliveProcess(RBIpc) then '
+            'when(n > 0 hiRegTimer(sprintf(nil "%s(%%d)" n-1) 1)) '
+            'else RBIpc = \'unbound RBStart())) '
+            'hiRegTimer("RBStop() %s(50)" 2)' % (callback, callback, callback)
+        )
+        client.execute_skill(script, timeout=min(5, remaining()), retry_connect=False)
+        delay = 0.2
+        while remaining() > 0:
+            if self._legacy_ciw_birth(pid, remaining()) != birth:
+                raise RuntimeError("Original legacy CIW exited or its PID was reused; retained restart evidence")
+            try:
+                replacement = client._ensure_daemon_capabilities(deadline, refresh=True)
+            except (ConnectionError, TimeoutError):
+                replacement = None
+            if replacement and replacement.get("daemon_instance") != caps["daemon_instance"]:
+                if replacement.get("auth") != "on" or replacement.get("virtuoso_pid") != pid:
+                    raise RuntimeError("Replacement does not match the original legacy CIW")
+                self.save_state()
+                return
+            time.sleep(min(delay, remaining()))
+            delay = min(1.5, delay * 1.5)
+
+    def existing_setup_path(self) -> str | None:
+        """Resolve an explicitly configured or already-generated bootstrap."""
+        if self._shared_setup:
+            return self._shared_setup
+        state = self.read_state(self._profile)
+        if state and state.get("setup_path"):
+            return str(state["setup_path"])
+        if self._ssh_runner is None:
+            candidate = state_dir() / "local" / "virtuoso_setup.il"
+            return str(candidate) if candidate.is_file() else None
+        runner = self._require_deployment_runner()
+        candidate = instance_scratch_root(runner) + "/daemon/virtuoso_setup.il"
+        result = runner.run_command("test -f " + shlex.quote(candidate), timeout=10)
+        return candidate if result.returncode == 0 else None
+
+    def _verify_discovered_instance(self, timeout: int) -> None:
+        if not self.instance_record and not self._legacy_fallback:
+            return
+        from virtuoso_bridge.instance_discovery import InstanceConnectionError
+        from virtuoso_bridge.virtuoso.basic.bridge import VirtuosoClient
+        client = VirtuosoClient(host="127.0.0.1", port=self.port, tunnel=self,
+                                daemon_token=self._daemon_token, timeout=timeout)
+        client.use_current_selection()
+        try:
+            caps = client._ensure_daemon_capabilities(time.monotonic() + timeout)
+            if self._legacy_fallback and caps.get("instance_record"):
+                raise RuntimeError("Endpoint advertises a registered instance absent from discovery; inspect the registry root")
+            from virtuoso_bridge.instance_discovery import compatibility_message
+            self.daemon_compatibility = compatibility_message(caps, automatic=self._discover_instances)
+        except Exception as exc:
+            raise InstanceConnectionError(
+                f"Daemon handshake failed at local port {self.port} "
+                f"(remote port {self.remote_port}): {exc}"
+            ) from exc
+
+    def verify_instance(self, timeout: int = 15) -> None:
+        """Verify the current record without discovery or state publication."""
+        if self._discover_instances and not self._daemon_token:
+            self._daemon_token = self.read_daemon_token()
+            if not self._daemon_token:
+                raise daemon_auth.DaemonTokenError("Cannot read the private daemon credential")
+        self._verify_discovered_instance(timeout)
 
     def stop(self) -> None:
         """Kill the tunnel and clean up."""
@@ -2254,36 +3238,56 @@ class SSHClient:
             return
         if _is_localhost(self._remote_host):
             # Local mode: no tunnel or SSH to tear down — just clear state
-            sf = _state_file(self._profile)
-            if sf.exists():
-                sf.unlink(missing_ok=True)
+            self._clear_state()
             return
 
         runner = self._require_runner()
+        if runner.is_tunnel_alive and not self._active_tunnel_matches():
+            runner.detach_port_forward()
+            self._tunnel_endpoint = None
         # Try state file PID first (may be from a previous session)
         if not runner.is_tunnel_alive:
-            state = self.read_state(self._profile)
+            state = self.read_state(self._profile, target=self.target)
             if state:
                 pid = state.get("tunnel_pid")
                 if pid:
-                    runner.tunnel_pid = pid
+                    saved_identity = state.get("tunnel_identity")
+                    if _saved_tunnel_pid_matches(
+                        pid,
+                        saved_identity,
+                        local_port=state.get("port"),
+                        remote_port=state.get("remote_port"),
+                    ):
+                        runner.tunnel_pid = pid
+                        if hasattr(runner, "tunnel_identity"):
+                            runner.tunnel_identity = saved_identity
+                        if hasattr(runner, "_tunnel_ports") and isinstance(state.get("port"), int) and isinstance(state.get("remote_port"), int):
+                            runner._tunnel_ports = (state["port"], state["remote_port"])
+                    else:
+                        logger.warning(
+                            "Refusing to terminate saved tunnel PID %s: process identity no longer matches",
+                            pid,
+                        )
 
-        runner.stop_port_forward()
+        try:
+            runner.stop_port_forward()
 
-        if (not self._keep_remote_files and self._remote_setup_done and self._remote_work_dir
-                and not daemon_auth.project_profile(self._profile)):
-            try:
-                deployment_runner = self._require_deployment_runner()
-                deployment_runner.run_command(f"rm -rf {shlex.quote(self._remote_work_dir)}")
-            except Exception:
-                logger.warning("Failed to clean up remote files at %s", self._remote_work_dir)
-
-        self.close()
-
-        # Clear state
-        sf = _state_file(self._profile)
-        if sf.exists():
-            sf.unlink(missing_ok=True)
+            if (not self._discover_instances and not self._keep_remote_files
+                    and self._remote_setup_done and self._remote_work_dir):
+                try:
+                    deployment_runner = self._require_deployment_runner()
+                    deployment_runner.run_command(f"rm -rf {shlex.quote(self._remote_work_dir)}")
+                except Exception:
+                    logger.warning("Failed to clean up remote files at %s", self._remote_work_dir)
+        except Exception as exc:
+            raise RuntimeError(
+                f"{exc}. Retained state: {_state_file(self._profile, self.target)}. "
+                "Run virtuoso-bridge status --inspect-state using the original --env/profile; "
+                "see the connection guide's legacy tunnel recovery procedure."
+            ) from exc
+        finally:
+            self.close()
+        self._clear_state()
 
     def close(self) -> None:
         """Close SSH runner without killing the tunnel (it survives for other scripts)."""
@@ -2315,7 +3319,7 @@ class SSHClient:
         """
         identity_path = self._remote_identity_path
         if not identity_path:
-            state = self.read_state(self._profile) or {}
+            state = self.read_state(self._profile, target=self.target) or {}
             identity_path = str(state.get("identity_path") or "")
         if not identity_path:
             return {}
@@ -2336,6 +3340,35 @@ class SSHClient:
 
     # -- state file ---------------------------------------------------------
 
+    @property
+    def target(self) -> str | None:
+        """``user@host:port`` of the daemon this client's tunnel leads to."""
+        return _tunnel_target(self._remote_user, self._daemon_host, self._port)
+
+    def _clear_state(self) -> None:
+        """Remove this target's state, and an old-format file describing it."""
+        for path in [_state_file(self._profile, self.target), _selection_file(self._profile),
+                     *_legacy_state_files(self._profile)]:
+            try:
+                state = _read_private_json(path, legacy_metadata=path != _selection_file(self._profile))
+                if path == _selection_file(self._profile):
+                    if not isinstance(state, dict):
+                        raise ValueError("Invalid saved selection")
+                    from virtuoso_bridge.instance_discovery import validate_record
+                    validate_record(state.get("record"))
+                    if state.get("target") != self.target:
+                        continue
+                else:
+                    _validate_state(state)
+                    if not self.target or not _state_target_matches(state, self.target):
+                        continue
+                path.unlink(missing_ok=True)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                logger.warning("Tunnel stopped; could not safely clear state at %s; inspect this file", path)
+                continue
+
     def save_state(self) -> None:
         """Save tunnel state so other processes can find the port."""
         state_dir().mkdir(parents=True, exist_ok=True)
@@ -2348,14 +3381,21 @@ class SSHClient:
             previous_daemon_sha256 = previous_state.get("deployed_daemon_sha256")
         is_local = _is_localhost(self._daemon_host)
         tunnel_pid = None
+        tunnel_identity = None
         if not is_local:
-            tunnel_pid = self._require_runner().tunnel_pid
+            runner = self._require_runner()
+            tunnel_pid = runner.tunnel_pid
+            tunnel_identity = getattr(runner, "tunnel_identity", None)
+            if tunnel_identity is None and tunnel_pid:
+                tunnel_identity = _process_identity(tunnel_pid)
         state = {
             "state_schema_version": 2,
             "remote_port": self._port,
             "mode": "local" if is_local else "remote",
             "port": self._port if is_local else self._local_port,
             "tunnel_pid": tunnel_pid,
+            "target": self.target,
+            "remote_user": self._remote_user,
             "remote_host": self._remote_host,
             "daemon_host": self._daemon_host,
             "deploy_host": self._deploy_host,
@@ -2395,7 +3435,30 @@ class SSHClient:
             },
             "started_at": time.time(),
         }
-        _atomic_write_json(_state_file(self._profile), state)
+        if tunnel_identity is not None:
+            state["tunnel_identity"] = tunnel_identity
+        # Credentials never enter connection metadata. Keep the old complete
+        # state until atomic replacement succeeds.
+        if self._discover_instances and self.instance_record:
+            from virtuoso_bridge.instance_discovery import validate_record
+            validate_record(self.instance_record)
+            if self.instance_record["port"] != self._port:
+                raise ValueError("Instance record and tunnel ports differ")
+            state["instance_record"] = self.instance_record
+        if daemon_auth.project_profile(self._profile):
+            _atomic_write_json(_state_file(self._profile), state)
+            return
+        _write_private_json(_state_file(self._profile, self.target), state)
+        for legacy in _legacy_state_files(self._profile):
+            try:
+                previous = _validate_state(_read_private_json(legacy, legacy_metadata=True))
+            except (OSError, ValueError):
+                continue
+            if isinstance(previous, dict) and _state_target_matches(previous, self.target):
+                legacy.unlink(missing_ok=True)
+        if self._discover_instances and self.instance_record:
+            selection = {"target": self.target, "port": self._port, "record": self.instance_record}
+            _write_private_json(_selection_file(self._profile), selection)
 
     @classmethod
     def read_request_status(
@@ -2930,17 +3993,91 @@ class SSHClient:
         }
 
     @staticmethod
-    def read_state(profile: str | None = None) -> dict[str, Any] | None:
-        """Read saved tunnel state."""
-        for sf in _state_file_candidates(profile):
-            if not sf.is_file():
-                continue
+    def read_state(profile: str | None = None, *, target: Any = _CONFIGURED) -> dict[str, Any] | None:
+        """Read the saved state of the tunnel to *target*.
+
+        *target* defaults to the configuration loaded into the environment,
+        so a tunnel another ``.env`` started for a different host is not
+        mistaken for this one. ``None`` ignores the configured target;
+        remote state must still record its destination port.
+        """
+        if daemon_auth.project_profile(profile):
+            for sf in _legacy_state_files(profile):
+                try:
+                    payload = _strict_json_loads(sf.read_text(encoding="utf-8"))
+                    return payload if isinstance(payload, dict) else None
+                except (OSError, ValueError):
+                    continue
+            return None
+        if target is _CONFIGURED:
+            suffix = f"_{profile}" if profile else ""
+            automatic = os.getenv(f"VB_AUTO_SESSIONS{suffix}", "0").strip() == "1"
+            target = _read_selection(profile).get("target") if automatic else None
+            if automatic and not target and os.getenv(f"VB_REMOTE_WORK_DIR{suffix}", "").strip():
+                return None  # legacy state has no proof of the requested directory
+            roles = remote_host_roles_from_os(profile, load=False)
+            if (automatic and not target and roles.daemon_host and not _is_localhost(roles.daemon_host)
+                    and not os.getenv(f"VB_REMOTE_PORT{suffix}", "").strip()):
+                return None  # automatic mode needs a saved discovery selection
+            target = target or _configured_target(profile)
+        if target:
+            candidates = [_state_file(profile, target)]
+        else:
+            # Without a configured target, a single saved tunnel is unambiguous.
+            prefix = _state_file(profile).stem + "-"
+            saved = [sf for sf in state_dir().glob(f"{prefix}*.json")]
+            candidates = saved if len(saved) == 1 else []
+        candidates += _legacy_state_files(profile)
+        for sf in candidates:
             try:
-                payload = _strict_json_loads(sf.read_text(encoding="utf-8"))
-                return payload if isinstance(payload, dict) else None
-            except (OSError, ValueError, json.JSONDecodeError):
+                state = _validate_state(_read_private_json(sf, legacy_metadata=True))
+            except (OSError, ValueError):
                 continue
+            if target and not _state_target_matches(state, target):
+                continue
+            if state.get("mode") == "remote" and not state.get("remote_port"):
+                continue
+            return state
         return None
+
+    @classmethod
+    def inspect_states(cls, profile: str | None = None) -> list[dict[str, Any]]:
+        """Inspect retained local files without discovery, credentials or SSH."""
+        paths = set(state_dir().glob("state*.json")) | set(_legacy_state_files(profile))
+        paths.add(_selection_file(profile))
+        results = []
+        for path in sorted(paths):
+            try:
+                value = _read_private_json(path, legacy_metadata=not path.name.startswith("instance-"))
+                if path.name.startswith("instance-"):
+                    from virtuoso_bridge.instance_discovery import validate_record
+                    record = validate_record(value.get("record"))
+                    result = {"path": str(path), "selection_port": record["port"],
+                              "target": value.get("target")}
+                else:
+                    value = _validate_state(value)
+                    result = {"path": str(path), **{key: value.get(key) for key in (
+                        "target", "profile", "port", "remote_port", "tunnel_pid")},
+                        "birth_identity_saved": bool(value.get("tunnel_identity"))}
+                results.append(result)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, AttributeError) as exc:
+                results.append({"path": str(path), "error": str(exc)})
+        return results
+
+    @classmethod
+    def running_targets(cls) -> list[tuple[str | None, str]]:
+        """(profile, target) of every live tunnel whose state names a target."""
+        found = []
+        for sf in sorted(state_dir().glob("state*.json")):
+            try:
+                state = _validate_state(_read_private_json(sf, legacy_metadata=True))
+            except (OSError, ValueError):
+                continue
+            if isinstance(state, dict) and state.get("target") and cls._state_is_live(state):
+                found.append((state.get("profile"), str(state["target"])))
+        return found
 
     @classmethod
     def is_running(cls, profile: str | None = None) -> bool:
@@ -2949,7 +4086,10 @@ class SSHClient:
         For local mode, the state file existing is sufficient — the daemon
         may not be loaded in CIW yet, so we skip port checks.
         """
-        state = cls.read_state(profile)
+        return cls._state_is_live(cls.read_state(profile))
+
+    @staticmethod
+    def _state_is_live(state: dict[str, Any] | None) -> bool:
         if not state:
             return False
         if state.get("mode") == "local":
@@ -2959,17 +4099,23 @@ class SSHClient:
         port = state.get("port")
         remote_port = state.get("remote_port")
         pid = state.get("tunnel_pid")
+        if any(type(value) is not int for value in (port, remote_port, pid)) or pid <= 0:
+            return False
         try:
             local_port = int(port)
         except (TypeError, ValueError):
             return False
-        if remote_port not in (None, ""):
-            try:
-                if int(remote_port) <= 0:
-                    return False
-            except (TypeError, ValueError):
+        try:
+            if not 1 <= int(remote_port) <= 65535:
                 return False
-        if local_port <= 0 or not _pid_is_alive(pid):
+        except (TypeError, ValueError):
+            return False
+        if state.get("target") and not _state_target_matches(state, state["target"]):
+            return False
+        if not 1 <= local_port <= 65535 or not _pid_is_alive(pid):
+            return False
+        saved_identity = state.get("tunnel_identity")
+        if saved_identity is not None and not _saved_tunnel_pid_matches(pid, saved_identity):
             return False
         return SSHRunner.can_reach_port(local_port)
 
@@ -3034,10 +4180,6 @@ class SSHClient:
             retry_transport_errors=retry_transport_errors,
         )
 
-    @property
-    def remote_port(self) -> int:
-        """Port used by the bridge daemon on the remote endpoint."""
-        return self._port
 
     @property
     def daemon_token(self) -> str | None:
@@ -3081,6 +4223,15 @@ class SSHClient:
         if self._ssh_runner is None:
             self._daemon_token = daemon_auth.local_token_or_raise()
             return self._daemon_token
+        # A cached copy saves the SSH round trip; a client whose handshake
+        # rejects it calls refresh_daemon_token().
+        cache = self.remote_cache_path()
+        cached = daemon_auth.read_remote_cache(cache).get("token") if cache else None
+        if isinstance(cached, str) and daemon_auth.is_valid_token(cached):
+            self._daemon_token = cached.lower()
+            self._daemon_token_from_cache = True
+            return self._daemon_token
+
         runner = self._ssh_runner
         budget = _TimeoutBudget.start(timeout, self._timeout)
         def run_command(command):
@@ -3093,8 +4244,7 @@ class SSHClient:
             )
             existing = (result.stdout or "").strip()
             if result.returncode == 0 and daemon_auth.is_valid_token(existing):
-                self._daemon_token = existing.lower()
-                return self._daemon_token
+                return self._adopt_fetched_token(existing.lower())
             # Provision a fresh token through the SSH channel.  Stage a
             # complete 0600 file, then hard-link it into place only if the
             # target is still absent.  Every concurrent starter reads back
@@ -3201,14 +4351,6 @@ class SSHClient:
         _update_env_file(_profiled_env_key("VB_REMOTE_PORT", self._profile), str(port))
         return True
 
-def _pid_is_alive(pid: Any) -> bool:
-    """Use the fork's Windows-safe process probe (never os.kill(pid, 0))."""
-    from virtuoso_bridge.transport.ssh import _process_is_alive
-    try:
-        parsed = int(pid)
-    except (TypeError, ValueError):
-        return False
-    return parsed > 0 and _process_is_alive(parsed)
 
 def _remote_port_occupancy_cmd(port: int) -> str:
     """POSIX-sh one-liner classifying who holds *port* on the remote host.

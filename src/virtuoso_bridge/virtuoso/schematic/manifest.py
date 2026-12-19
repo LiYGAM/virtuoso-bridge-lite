@@ -26,7 +26,6 @@ import uuid
 
 from virtuoso_bridge.virtuoso.editor import ensure_operation_response
 from virtuoso_bridge.virtuoso.ops import (
-    default_view_type_for,
     escape_skill_string,
     open_cell_view,
     skill_point,
@@ -38,6 +37,13 @@ from virtuoso_bridge.virtuoso.schematic.exact_geometry import (
     solve_exact_geometry,
 )
 from virtuoso_bridge.virtuoso.schematic.diagnostics import check_and_save_schematic
+from virtuoso_bridge.virtuoso.schematic.manifest_connectivity import (
+    NATIVE_MANIFEST_SCHEMA,
+    carries_net,
+    member_names,
+    net_members,
+    project_native_circuit,
+)
 from virtuoso_bridge.virtuoso.response import response_fields
 from virtuoso_bridge.virtuoso.skill_output import (
     is_single_complete_skill_list,
@@ -137,7 +143,11 @@ def _validate_manifest_circuit(circuit: Mapping[str, Any]) -> None:
     )
     references: set[str] = set()
     instance_pins: dict[str, set[str]] = {}
-    source_terms: set[tuple[str, str, str]] = set()
+    source_terms: dict[tuple[str, str], set[str]] = {}
+    native = circuit.get("nativeConnectivity") is True
+
+    def matches(declared: str, net: str) -> bool:
+        return carries_net(declared, net) if native else declared == net
     for index, item in enumerate(instances):
         where = f"{prefix}.instances[{index}]"
         reference = _nonempty_string(item.get("reference"), field=f"{where}.reference")
@@ -174,7 +184,7 @@ def _validate_manifest_circuit(circuit: Mapping[str, Any]) -> None:
             if target_pin in target_pins:
                 raise ValueError(f"{where} has duplicate target pin {target_pin!r}")
             target_pins.add(target_pin)
-            source_terms.add((source_id, source_pin, net_name))
+            source_terms.setdefault((source_id, source_pin), set()).add(net_name)
         instance_pins[reference] = target_pins
 
     ports, port_names = _unique_rows(
@@ -245,7 +255,7 @@ def _validate_manifest_circuit(circuit: Mapping[str, Any]) -> None:
             )
             if junction_id not in junction_ids:
                 raise ValueError(f"{where} references unknown junction {junction_id!r}")
-            if junction_nets[junction_id] != net_name:
+            if not matches(junction_nets[junction_id], net_name):
                 raise ValueError(f"{where} junction is on a different net")
             return
         if kind not in {"instance", "port"}:
@@ -257,9 +267,12 @@ def _validate_manifest_circuit(circuit: Mapping[str, Any]) -> None:
         if kind == "port":
             if instance_id not in occurrence_ids:
                 raise ValueError(f"{where} references unknown port occurrence {instance_id!r}")
-            if occurrence_nets[instance_id] != net_name:
+            if not matches(occurrence_nets[instance_id], net_name):
                 raise ValueError(f"{where} port occurrence is on a different net")
-        elif (instance_id, pin_name, net_name) not in source_terms:
+        elif not any(
+            matches(expected, net_name)
+            for expected in source_terms.get((instance_id, pin_name), ())
+        ):
             raise ValueError(
                 f"{where} cannot resolve instance endpoint "
                 f"{instance_id}.{pin_name} on net {net_name!r}"
@@ -365,8 +378,11 @@ def load_schematic_manifest(value: JsonSource) -> dict[str, Any]:
     """Load and fully preflight a process-independent schematic manifest."""
 
     manifest = _load_mapping(value, label="schematic manifest")
-    if manifest.get("schema") != _MANIFEST_SCHEMA:
-        raise ValueError(f"schematic manifest schema must be {_MANIFEST_SCHEMA!r}")
+    schema = manifest.get("schema")
+    if schema not in (_MANIFEST_SCHEMA, NATIVE_MANIFEST_SCHEMA):
+        raise ValueError(
+            f"schematic manifest schema must be {_MANIFEST_SCHEMA!r} or {NATIVE_MANIFEST_SCHEMA!r}"
+        )
     circuits = manifest.get("circuits")
     if not isinstance(circuits, list) or not circuits:
         raise ValueError("schematic manifest must contain a non-empty circuits list")
@@ -380,7 +396,12 @@ def load_schematic_manifest(value: JsonSource) -> dict[str, Any]:
         if name in seen:
             raise ValueError(f"duplicate circuit cellName {name!r}")
         seen.add(name)
-        _validate_manifest_circuit(circuit)
+        if schema == NATIVE_MANIFEST_SCHEMA:
+            _validate_manifest_circuit(project_native_circuit(circuit))
+        else:
+            if "nativeConnectivity" in circuit:
+                raise ValueError("nativeConnectivity requires schematic manifest v2")
+            _validate_manifest_circuit(circuit)
     return manifest
 
 
@@ -550,7 +571,17 @@ def plan_manifest_circuit(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Prepare and solve one manifest circuit without contacting Virtuoso."""
 
+    native = source.get("nativeConnectivity") is True
+    if native:
+        source = project_native_circuit(source)
+        _validate_manifest_circuit(source)
     prepared = prepare_schematic_for_process(source, process_map, process)
+    if native:
+        for item in prepared["instances"]:
+            width = len(prepared["nativeArrayMembers"].get(item["reference"], ())) or 1
+            for node in item["nodes"]:
+                count = len(net_members(node["netName"]))
+                member_names(node["pinName"], count // width, f'{item["reference"]} target pin')
     devices = _process_devices(process_map, process)
     geometry = ExactGeometryConfig(
         source_scale=float(process_map.get("sourceScaleInGridUnits", 1.0)),
@@ -670,12 +701,11 @@ def _create_instance(
     library = str(item["targetLibrary"])
     cell = str(item["targetCell"])
     view = str(item.get("targetView", "symbol"))
-    view_type = default_view_type_for(view)
     reference = str(item["reference"])
     return (
         "let((vbMaster vbInst vbResult) "
         f'vbMaster = dbOpenCellViewByType({_q(library)} {_q(cell)} {_q(view)} '
-        f'{_q(view_type)} "r") '
+        '"schematicSymbol" "r") '
         'unless(vbMaster error("instance master open failed")) '
         "vbResult = unwindProtect(progn("
         f'vbInst = dbCreateInst(cv vbMaster {_q(reference)} '
@@ -691,14 +721,16 @@ def _create_pin(
     name: str,
     xy: PointLike,
     orientation: str,
+    direction: str = "inputOutput",
 ) -> str:
+    master = {"input": "ipin", "output": "opin", "inputOutput": "iopin"}[direction]
     return (
         "let((vbPinMaster vbPin vbResult) "
-        'vbPinMaster = dbOpenCellViewByType("basic" "iopin" "symbol" '
+        f'vbPinMaster = dbOpenCellViewByType("basic" {_q(master)} "symbol" '
         '"schematicSymbol" "r") '
         'unless(vbPinMaster error("pin master open failed")) '
         "vbResult = unwindProtect(progn("
-        f'vbPin = schCreatePin(cv vbPinMaster {_q(name)} "inputOutput" nil '
+        f'vbPin = schCreatePin(cv vbPinMaster {_q(name)} {_q(direction)} nil '
         f'{skill_point(xy[0], xy[1])} {_q(orientation)}) '
         f'unless(vbPin error("pin creation failed: {escape_skill_string(name)}")) '
         "vbPin) "
@@ -738,19 +770,26 @@ def _label_instance_term_at_center(instance: str, term: str, net: str) -> str:
     )
 
 
-def _wire_on_net(points: Sequence[tuple[float, float]], net_name: str) -> str | None:
-    compact = [points[0]] if points else []
-    for point in points[1:]:
-        if point != compact[-1]:
-            compact.append(point)
-    if len(compact) < 2:
-        return None
+def _wire_on_net(
+    start: PointLike, end: PointLike, net_name: str, *, label: bool, bus: bool = False,
+) -> str:
+    width = "0.0625" if bus else "0"
+    label_command = ""
+    if label:
+        orientation = "R90" if start[0] == end[0] else "R0"
+        label_command = (
+            "rbWire = car(rbWires) "
+            'unless(rbWire error("wire for net label was not created")) '
+            f'unless(schCreateWireLabel(cv rbWire centerBox(rbWire~>bBox) {_q(net_name)} '
+            f'"lowerCenter" "{orientation}" "stick" 0.05 nil) error("wire label creation failed")) '
+        )
     return (
-        "let((rbNet rbWires) "
+        "let((rbNet rbWires rbWire) "
         f"rbNet = {_find_net_expr(net_name)} "
         'unless(rbNet error("wire net not found")) '
-        f'rbWires = schCreateWire(cv "route" "full" {skill_point_list(compact)} 0 0 0 nil nil) '
+        f'rbWires = schCreateWire(cv "route" "full" {skill_point_list([start, end])} 0 0 {width} nil nil) '
         "foreach(rbFig rbWires dbAddFigToNet(rbFig rbNet)) "
+        f"{label_command}"
         "rbWires)"
     )
 
@@ -784,6 +823,7 @@ def _set_instance_properties(
     }
     body = [
         "let((rbInst rbICDF rbCCDF rbSaved cdfgData cdfgForm rbParam "
+        "rbVal rbIntVal rbFloatVal rbBoolVal "
         "rbCallback rbCallbackResult rbUpdateAttempt)",
         f'rbInst = car(setof(x cv~>instances x~>name == {_q(str(item["reference"]))}))',
         'unless(rbInst error("instance not found for parameters"))',
@@ -808,7 +848,16 @@ def _set_instance_properties(
                 (
                     f"rbParam = get(rbCCDF {_q(name)})",
                     f'unless(rbParam error("unknown CDF parameter: {escape_skill_string(name)}"))',
-                    f"rbParam~>value = {_q(value)}",
+                    f"rbVal = {_q(value)}",
+                    'when(rbParam~>paramType == "int" && (rbIntVal = atoi(rbVal)) && sprintf(nil "%d" rbIntVal) == rbVal rbVal = rbIntVal)',
+                    'when(rbParam~>paramType == "float" && stringp(rbVal) '
+                    "rbFloatVal = if(isCallable('cdfParseFloatString) cdfParseFloatString(rbVal) atof(rbVal)) "
+                    "when(numberp(rbFloatVal) rbVal = float(rbFloatVal)))",
+                    'when(rbParam~>paramType == "boolean" && stringp(rbVal) '
+                    "rbBoolVal = lowerCase(rbVal) "
+                    'cond((rbBoolVal == "t" || rbBoolVal == "true" rbVal = t) '
+                    '(rbBoolVal == "nil" || rbBoolVal == "false" rbVal = nil)))',
+                    "rbParam~>value = rbVal",
                 )
             )
         for name in mapped:
@@ -848,6 +897,84 @@ def _point_on_open_axis_segment(
     return False
 
 
+def _display_only_power_rails(
+    source: Mapping[str, Any], layout: Mapping[str, Any],
+) -> list[Mapping[str, Any]]:
+    """Recognize isolated straight rail tails, never general dangling wires."""
+    geometry = source["sourceGeometry"]
+    junctions = {row["id"]: row for row in geometry.get("junctions", [])}
+    references: Counter[str] = Counter()
+    for route in geometry["routes"]:
+        for endpoint in [route["start"], *route["steps"]]:
+            if endpoint["kind"] == "junction":
+                references[endpoint["junctionId"]] += 1
+    for contact in geometry.get("contacts", []):
+        for endpoint in contact["endpoints"]:
+            if endpoint["kind"] == "junction":
+                references[endpoint["junctionId"]] += 1
+    for annotation in geometry.get("annotationStubs", []):
+        references[annotation.get("anchorJunctionId", "")] += 1
+
+    def free_endpoint(endpoint: Mapping[str, Any]) -> bool:
+        name = endpoint.get("junctionId")
+        return (endpoint["kind"] == "junction"
+                and junctions.get(name, {}).get("role") == "route-anchor"
+                and references[name] == 1)
+
+    by_id = {row["id"]: row for row in layout["routes"]}
+    protected = [tuple(point) for pins in layout["anchors"].values() for point in pins.values()]
+    protected += [tuple(port["xy"]) for port in layout["ports"]]
+    paths = [(row, False) for row in layout["routes"]]
+    for key in ("contacts", "expandedLinks", "bulkStubs", "bulkShorts", "annotationStubs"):
+        paths.extend((row, True) for row in layout[key])
+    display = []
+    supporting_paths = {}
+    for route in geometry["routes"]:
+        if route.get("presentation") != "power-rail" or len(route["steps"]) != 1:
+            continue
+        first, last = free_endpoint(route["start"]), free_endpoint(route["steps"][0])
+        if first == last:
+            continue
+        row = by_id[route["id"]]
+        if len(row["points"]) != 2:
+            continue
+        a, b = map(tuple, row["points"])
+        if a == b or (a[0] != b[0] and a[1] != b[1]):
+            continue
+        leaf, join = (a, b) if first else (b, a)
+        if any(point == leaf or _point_on_open_axis_segment(point, a, b) for point in protected):
+            continue
+
+        # A bounding-box overlap is deliberately conservative for crossing and
+        # diagonal wires. The only allowed intersection is the connected end.
+        safe, connected = True, []
+        for other, orthogonal in paths:
+            if other is row:
+                continue
+            points = [tuple(point) for point in other["points"]]
+            segments = ([segment for point in points[1:]
+                         for segment in _orthogonal_segments(points[0], point)]
+                        if orthogonal else list(zip(points, points[1:])))
+            for c, d in segments:
+                low = tuple(max(min(a[i], b[i]), min(c[i], d[i])) for i in (0, 1))
+                high = tuple(min(max(a[i], b[i]), max(c[i], d[i])) for i in (0, 1))
+                if any(low[i] > high[i] for i in (0, 1)):
+                    continue
+                if low != join or high != join or other["netName"] != row["netName"]:
+                    safe = False
+                if other["netName"] == row["netName"] and (
+                    join in (c, d) or _point_on_open_axis_segment(join, c, d)
+                ):
+                    connected.append(other)
+        if safe and connected:
+            display.append(row)
+            supporting_paths[row["id"]] = connected
+    # Two removable tails must not make an otherwise floating island disappear.
+    removed = {id(row) for row in display}
+    return [row for row in display
+            if any(id(other) not in removed for other in supporting_paths[row["id"]])]
+
+
 def apply_terminal_escape_detours(
     source: Mapping[str, Any],
     layout: dict[str, Any],
@@ -875,6 +1002,22 @@ def apply_terminal_escape_detours(
                     "point": tuple(layout["anchors"][reference][pin_name]),
                 }
             )
+
+    fixed_points: set[PointLike] = {anchor["point"] for anchor in anchors}
+    for key in ("ports", "junctions"):
+        for row in layout.get(key, ()):
+            if "xy" in row:
+                fixed_points.add(tuple(row["xy"]))
+    for key in (
+        "contacts",
+        "expandedLinks",
+        "bulkStubs",
+        "bulkShorts",
+        "annotationStubs",
+    ):
+        for row in layout.get(key, ()):
+            for point in row.get("points", ()):
+                fixed_points.add(tuple(point))
 
     point_use: dict[tuple[str, PointLike], int] = {}
     for route in layout["routes"]:
@@ -914,19 +1057,40 @@ def apply_terminal_escape_detours(
                 key=lambda item: (item["reference"], item["pinName"]),
             )[0]
             origin = origins[anchor["reference"]]
+            can_shift_interior_bend = (
+                anchor["point"] == end
+                and index > 0
+                and len(rewritten) >= 2
+                and start not in fixed_points
+                and point_use[(route["netName"], start)] == 1
+            )
             if start[0] == end[0]:
                 direction = -1 if anchor["point"][0] < origin[0] else 1
                 offset = direction * clearance
                 shifted_start = (start[0] + offset, start[1])
-                if anchor["point"] == end and point_use[(route["netName"], start)] == 1:
-                    rewritten[-1] = shifted_start
+                if (
+                    can_shift_interior_bend
+                    and rewritten[-2][1] == start[1]
+                    and rewritten[-2][0] != start[0]
+                ):
+                    if rewritten[-2] == shifted_start:
+                        rewritten.pop()
+                    else:
+                        rewritten[-1] = shifted_start
                 dogleg = [shifted_start, (end[0] + offset, end[1]), end]
             elif start[1] == end[1]:
                 direction = -1 if anchor["point"][1] < origin[1] else 1
                 offset = direction * clearance
                 shifted_start = (start[0], start[1] + offset)
-                if anchor["point"] == end and point_use[(route["netName"], start)] == 1:
-                    rewritten[-1] = shifted_start
+                if (
+                    can_shift_interior_bend
+                    and rewritten[-2][0] == start[0]
+                    and rewritten[-2][1] != start[1]
+                ):
+                    if rewritten[-2] == shifted_start:
+                        rewritten.pop()
+                    else:
+                        rewritten[-1] = shifted_start
                 dogleg = [shifted_start, (end[0], end[1] + offset), end]
             else:
                 raise ValueError(
@@ -955,6 +1119,75 @@ def _point_to_uu(point: Sequence[float], grid: float) -> PointLike:
     return round(float(point[0]) * grid, 9), round(float(point[1]) * grid, 9)
 
 
+def _snap_layout_to_database_grid(
+    layout: dict[str, Any], grid: float, dbu_per_uu: float,
+) -> None:
+    """Use representable coordinates for both native creation and readback."""
+    if not math.isfinite(dbu_per_uu) or dbu_per_uu <= 0:
+        raise ValueError("schematic database units must be positive and finite")
+    units = grid * dbu_per_uu
+    shifted = 0
+    largest_shift = 0.0
+
+    def snap(point: Sequence[float]) -> PointLike:
+        nonlocal shifted, largest_shift
+        # Half-up rounding commutes with integral pin offsets; ties-to-even does not.
+        result = tuple(math.floor(round(float(value) * units, 9) + 0.5) / units for value in point)
+        shift = max(abs(a - float(b)) * grid for a, b in zip(result, point))
+        shifted += int(shift > 1e-12)
+        largest_shift = max(largest_shift, shift)
+        return result
+
+    # Quantizing a master offset separately from its origin would detach wires.
+    for reference, anchors in layout["anchors"].items():
+        origin = layout["placements"][reference]
+        for anchor in anchors.values():
+            for value, base in zip(anchor, origin):
+                offset = (float(value) - float(base)) * units
+                if not math.isclose(offset, round(offset), rel_tol=0, abs_tol=1e-7):
+                    raise ValueError(f"{reference} master pin offset is off the target database grid")
+
+    placements = {name: snap(point) for name, point in layout["placements"].items()}
+    anchors = {
+        reference: {name: snap(point) for name, point in pins.items()}
+        for reference, pins in layout["anchors"].items()
+    }
+    paths = {}
+    for key in ("routes", "contacts", "expandedLinks", "bulkStubs", "bulkShorts", "annotationStubs"):
+        paths[key] = []
+        for row in layout[key]:
+            points = [snap(point) for point in row["points"]]
+            for old_a, old_b, new_a, new_b in zip(row["points"], row["points"][1:], points, points[1:]):
+                for axis in (0, 1):
+                    if old_a[axis] != old_b[axis] and new_a[axis] == new_b[axis]:
+                        raise ValueError(f"{key} segment collapses on the target database grid")
+            paths[key].append({**row, "points": points})
+    ports = [{**row, "xy": snap(row["xy"])} for row in layout["ports"]]
+    junctions = [{**row, "xy": snap(row["xy"])} for row in layout["junctions"]]
+    layout.update(placements=placements, anchors=anchors, ports=ports, junctions=junctions, **paths)
+    layout["geometryAudit"]["databaseGrid"] = {
+        "dbuPerUserUnit": dbu_per_uu,
+        "shiftedPointOccurrences": shifted,
+        "maxShiftInUserUnits": largest_shift,
+    }
+
+
+def _schematic_database_units(client: Any, library: str, *, timeout: int) -> float:
+    raw = _checked_skill_output(
+        client,
+        f'techGetDBUPerUU(techGetTechFile(ddGetObj({_q(library)})) "schematic")',
+        context=f"read schematic database units for {library}",
+        timeout=timeout,
+    )
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"cannot determine schematic database units for {library}: {raw!r}") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"invalid schematic database units for {library}: {raw!r}")
+    return value
+
+
 def _orthogonal_segments(start: PointLike, end: PointLike) -> list[list[PointLike]]:
     if start == end:
         return []
@@ -964,29 +1197,118 @@ def _orthogonal_segments(start: PointLike, end: PointLike) -> list[list[PointLik
     return [[start, bend], [bend, end]]
 
 
-def _add_path_commands(
-    commands: list[str],
+WireSegment = tuple[str, PointLike, PointLike]
+
+
+def _wire_segments(
     rows: Sequence[Mapping[str, Any]],
     grid: float,
     *,
     orthogonal: bool,
-) -> int:
-    count = 0
+) -> list[WireSegment]:
+    wires = []
     for row in rows:
         points = [_point_to_uu(point, grid) for point in row["points"]]
         if orthogonal:
-            segments: list[list[PointLike]] = []
-            for point in points[1:]:
-                segments.extend(_orthogonal_segments(points[0], point))
+            segments = [
+                pair for point in points[1:] for pair in _orthogonal_segments(points[0], point)
+            ]
         else:
             # Some IC6.1.8 builds keep only the first leg of a multi-bend wire.
             segments = [list(pair) for pair in zip(points, points[1:])]
-        for segment in segments:
-            command = _wire_on_net(segment, str(row["netName"]))
-            if command:
-                commands.append(command)
-                count += 1
-    return count
+        wires.extend((str(row["netName"]), start, end) for start, end in segments if start != end)
+    return wires
+
+
+def _add_native_named_connections(
+    source: Mapping[str, Any],
+    layout: Mapping[str, Any],
+    wires: list[WireSegment],
+    grid: float,
+    length: float,
+) -> None:
+    """Provide wire geometry for terminal connections with no authored route."""
+    contacts = []
+    for item in source["instances"]:
+        reference = item["reference"]
+        origin = layout["placements"][reference]
+        for node in item["nodes"]:
+            point = layout["anchors"][reference][node["pinName"]]
+            outward = (point[0] - origin[0], point[1] - origin[1])
+            contacts.append((f'{reference}.{node["pinName"]}', node["netName"], point, outward, False))
+    for port in layout["ports"]:
+        net = port["netName"]
+        members = net_members(net)
+        name = port["name"]
+        implicit = member_names(name, len(members), "port") == members
+        contacts.append((name, net, port["xy"], (1.0, 0.0), implicit))
+
+    def touches(point: PointLike, start: PointLike, end: PointLike) -> bool:
+        return point in (start, end) or _point_on_open_axis_segment(point, start, end)
+
+    occupied = {_point_to_uu(row[2], grid) for row in contacts}
+    directions = ((-1, 0), (1, 0), (0, -1), (0, 1))
+    for reference, net, point, outward, implicit in contacts:
+        start = _point_to_uu(point, grid)
+        if implicit or any(name == net and touches(start, a, b) for name, a, b in wires):
+            continue
+        for dx, dy in sorted(directions, key=lambda d: -(d[0] * outward[0] + d[1] * outward[1])):
+            end = _point_to_uu((point[0] + dx * length, point[1] + dy * length), grid)
+            if end == start or any(touches(p, start, end) for p in occupied - {start}):
+                continue
+            if any(
+                name != net
+                and (touches(end, a, b) or any(touches(p, start, end) for p in (a, b) if p != start))
+                for name, a, b in wires
+            ):
+                continue
+            wires.append((net, start, end))
+            break
+        else:
+            raise ValueError(f"no space at {reference!r} for its declared net {net!r}")
+
+
+def _wire_island_labels(
+    wires: Sequence[WireSegment], ports: Sequence[Mapping[str, Any]], grid: float,
+    *, label_single_islands: bool = False,
+) -> set[int]:
+    """Choose a wire to name in each island of a split net without a named pin."""
+    graphs: dict[str, dict[PointLike, list[tuple[PointLike, int]]]] = {}
+    for index, (net, start, end) in enumerate(wires):
+        graph = graphs.setdefault(net, {})
+        graph.setdefault(start, []).append((end, index))
+        graph.setdefault(end, []).append((start, index))
+    named_pins = {
+        (str(port["netName"]), _point_to_uu(port["xy"], grid))
+        for port in ports if port["name"] == port["netName"]
+    }
+    for net, point in named_pins:
+        if net in graphs:
+            graphs[net].setdefault(point, [])
+    labels: set[int] = set()
+    for net, graph in graphs.items():
+        visited: set[PointLike] = set()
+        islands: list[tuple[int | None, bool]] = []
+        for origin in graph:
+            if origin in visited:
+                continue
+            pending = [origin]
+            visited.add(origin)
+            named = False
+            while pending:
+                point = pending.pop()
+                named |= (net, point) in named_pins
+                for neighbor, _ in graph[point]:
+                    if neighbor not in visited:
+                        visited.add(neighbor)
+                        pending.append(neighbor)
+            first_wire = graph[origin][0][1] if graph[origin] else None
+            islands.append((first_wire, named))
+        if len(islands) > 1 or label_single_islands:
+            labels.update(
+                index for index, named in islands if index is not None and not named
+            )
+    return labels
 
 
 def _checked_skill_output(
@@ -1212,6 +1534,12 @@ def import_manifest_circuit(
         raise FileExistsError(
             f"target schematic {library}/{cell} exists; pass overwrite=True to replace it"
         )
+    _snap_layout_to_database_grid(
+        layout, grid,
+        _schematic_database_units(client, library, timeout=min(timeout, 30)),
+    )
+    display_rails = _display_only_power_rails(prepared, layout)
+    display_ids = {row["id"] for row in display_rails}
     staging_cell = f"__vb_stage_{uuid.uuid4().hex[:16]}"
 
     commands: list[str] = []
@@ -1237,9 +1565,19 @@ def import_manifest_circuit(
                 )
             )
 
-    wire_commands = _add_path_commands(
-        commands, layout["routes"], grid, orthogonal=False
+    wires = _wire_segments(
+        [row for row in layout["routes"] if row["id"] not in display_ids],
+        grid, orthogonal=False,
     )
+    for row in display_rails:
+        points = [_point_to_uu(point, grid) for point in row["points"]]
+        commands.append(
+            'let((vbRail) vbRail = dbCreateLine(cv list("annotate" "drawing") '
+            f'{skill_point_list(points)}) '
+            'unless(vbRail error("display rail creation failed")) '
+            f'dbReplaceProp(vbRail "vbDisplayRailId" "string" {_q(row["id"])}) '
+            'vbRail)'
+        )
     for key in (
         "contacts",
         "expandedLinks",
@@ -1247,12 +1585,28 @@ def import_manifest_circuit(
         "bulkShorts",
         "annotationStubs",
     ):
-        wire_commands += _add_path_commands(
-            commands, layout[key], grid, orthogonal=True
+        wires.extend(_wire_segments(layout[key], grid, orthogonal=True))
+    native = prepared.get("nativeConnectivity") is True
+    directions = {port["name"]: port["direction"] for port in prepared["ports"]} if native else {}
+    if native:
+        _add_native_named_connections(
+            prepared, layout, wires, grid,
+            float(process_map.get("localLabelStubInGridUnits", 4.0)),
         )
+        if prepared.get("netAliases"):
+            aliases = json.dumps(prepared["netAliases"], sort_keys=True, separators=(",", ":"))
+            commands.append(
+                f'dbReplaceProp(cv "vbManifestNetAliases" "string" {_q(aliases)})'
+            )
+    wire_labels = _wire_island_labels(wires, layout["ports"], grid, label_single_islands=native)
+    commands.extend(
+        _wire_on_net(start, end, net, label=index in wire_labels, bus=native and "," in net)
+        for index, (net, start, end) in enumerate(wires)
+    )
     for port in layout["ports"]:
         xy = _point_to_uu(port["xy"], grid)
-        commands.append(_create_pin(str(port["name"]), xy, pin_orientation(port)))
+        name = str(port["name"])
+        commands.append(_create_pin(name, xy, pin_orientation(port), directions.get(name, "inputOutput")))
 
     expanded_supply_labels: list[str] = []
     for item in prepared["instances"]:
@@ -1312,7 +1666,12 @@ def import_manifest_circuit(
         "logicalPorts": [str(item["name"]) for item in prepared["ports"]],
         "portOccurrences": len(layout["ports"]),
         "nets": len(prepared["nets"]),
-        "wireCommands": wire_commands,
+        "wireCommands": len(wires),
+        "displayOnlyRails": [
+            {"id": row["id"], "sourceNet": row["netName"],
+             "points": [list(_point_to_uu(point, grid)) for point in row["points"]]}
+            for row in display_rails
+        ],
         "operationCount": operation_count,
         "geometryAudit": layout["geometryAudit"],
         "routingAdjustments": routing_adjustments,
@@ -1320,6 +1679,12 @@ def import_manifest_circuit(
         "warnings": warnings,
         "overwrite": overwrite,
     }
+    if native:
+        groups = prepared["nativeArrayMembers"]
+        result["arrayMembers"] = {name: list(members) for name, members in groups.items()}
+        result["logicalInstances"] = len(prepared["instances"]) + sum(
+            len(members) - 1 for members in groups.values()
+        )
     for key in ("galleryId", "galleryName", "sourceId", "sourceName"):
         if key in prepared:
             result[key] = prepared[key]
@@ -1493,6 +1858,83 @@ def _parameter_values_match(expected: Any, actual: Any) -> bool:
     return str(expected) == str(actual)
 
 
+def _verify_display_rails(client: Any, result: Mapping[str, Any], *, timeout: int) -> list[str]:
+    from virtuoso_bridge.virtuoso.schematic.reader import _build_cellview_read_skill
+
+    expected = result.get("displayOnlyRails", [])
+    if not expected:
+        return []
+    template = '''let((cv rows)
+      {owned_read_start}
+      cv = {cv_expr}
+      unless(cv error("display rail readback open failed"))
+      rows = nil
+      foreach(shape cv~>shapes
+        when(shape~>vbDisplayRailId
+          rows = cons(list(shape~>vbDisplayRailId shape~>objType
+            shape~>layerName shape~>purpose shape~>net~>name shape~>points) rows)))
+      list("vbDisplayRails" rows)
+      {owned_read_cleanup})'''
+    raw = _checked_skill_output(
+        client, _build_cellview_read_skill(template, result["library"], result["cellName"]),
+        context="read display-only rail geometry", timeout=timeout,
+    )
+    data = parse_sexpr(raw)
+    if not isinstance(data, list) or len(data) != 2 or data[0] != "vbDisplayRails":
+        return ["invalid display rail readback"]
+    rows = data[1] or []
+    if not isinstance(rows, list) or any(not isinstance(row, list) or len(row) != 6 for row in rows):
+        return ["invalid display rail rows"]
+    if Counter(row[0] for row in rows) != Counter(row["id"] for row in expected):
+        return ["display rail count or identities changed"]
+    actual = {row[0]: row[1:] for row in rows}
+    errors = []
+    for row in expected:
+        got = actual[row["id"]]
+        try:
+            points = [[float(value) for value in point] for point in got[4]]
+        except (TypeError, ValueError):
+            points = None
+        if got[:4] != ["line", "annotate", "drawing", None] or points != row["points"]:
+            errors.append(f"display rail {row['id']} lost its geometry or became electrically connected")
+    return errors
+
+
+def _read_native_manifest_connectivity(
+    client: Any, result: Mapping[str, Any], *, timeout: int,
+) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, tuple[str, ...]]], dict[str, list[str]]]:
+    library, cell = result["library"], result["cellName"]
+    open_view = open_cell_view(library, cell, view="schematic", mode="r")
+    skill = f"""
+let((cv netRows instanceRows aliases property)
+  {open_view}
+  unless(cv error("cannot read native manifest connectivity"))
+  unwindProtect(progn(
+    netRows = foreach(mapcar net cv~>nets
+      list(net~>name foreach(mapcar signal net~>signals signal~>name)))
+    instanceRows = foreach(mapcar inst setof(i cv~>instances i~>purpose != "pin")
+      list(inst~>name inst~>master~>viewName dbProduceMemName(inst~>name)))
+    property = dbGetPropByName(cv "vbManifestNetAliases")
+    aliases = when(property property~>value)
+    list(netRows instanceRows aliases)
+  ) dbClose(cv)))
+"""
+    raw = _checked_skill_output(
+        client, skill, context="native schematic connectivity readback", timeout=timeout,
+    )
+    if not is_single_complete_skill_list(raw):
+        raise RuntimeError("incomplete native schematic connectivity readback")
+    data = parse_sexpr(raw)
+    if not isinstance(data, list) or len(data) != 3:
+        raise RuntimeError("malformed native schematic connectivity readback")
+    net_rows, instance_rows, aliases = data
+    return (
+        {name: tuple(members or (name,)) for name, members in net_rows or ()},
+        {name: (view, tuple(members or ())) for name, view, members in instance_rows or ()},
+        json.loads(aliases) if aliases else {},
+    )
+
+
 def verify_manifest_circuit(
     client: Any,
     prepared_source: Mapping[str, Any],
@@ -1517,10 +1959,38 @@ def verify_manifest_circuit(
     )
     by_name = {item["name"]: item for item in data["instances"]}
     errors: list[str] = []
+    native = prepared_source.get("nativeConnectivity") is True
+    if native:
+        signals, actual_occurrences, aliases = _read_native_manifest_connectivity(
+            client, result, timeout=timeout,
+        )
+        if aliases != prepared_source.get("netAliases", {}):
+            errors.append("native net alias metadata changed")
+    else:
+        signals, actual_occurrences = {}, {}
     actual_by_expected_net: dict[str, set[str]] = {}
     expected_terms_by_net: dict[str, list[str]] = {}
     component_terms: dict[str, dict[str, list[str]]] = {}
     parameter_errors: list[str] = []
+
+    def record_connection(name: str, expected_net: str, actual_net: str | None) -> None:
+        expected_terms_by_net.setdefault(expected_net, []).append(name)
+        if actual_net is None:
+            errors.append(f"{name} is unconnected")
+            return
+        actual_by_expected_net.setdefault(expected_net, set()).add(actual_net)
+        component_terms.setdefault(expected_net, {}).setdefault(actual_net, []).append(name)
+
+    def record_native_connection(name: str, expected_net: str, actual_net: str | None) -> None:
+        expected_members = net_members(expected_net)
+        actual_members = signals.get(actual_net, ()) if actual_net is not None else ()
+        if expected_members != actual_members:
+            errors.append(f"{name} ordered signals {actual_members!r} != {expected_members!r}")
+        for index, member in enumerate(expected_members):
+            actual = actual_members[index] if index < len(actual_members) else None
+            record_connection(f"{name}[{index}]", member, actual)
+
+    record = record_native_connection if native else record_connection
     if len(by_name) != len(prepared_source["instances"]):
         errors.append(
             f'instance count {len(by_name)} != {len(prepared_source["instances"])}'
@@ -1531,6 +2001,13 @@ def verify_manifest_circuit(
         if actual is None:
             errors.append(f"missing instance {reference}")
             continue
+        if native:
+            expected_members = prepared_source["nativeArrayMembers"].get(reference, (reference,))
+            view, actual_members = actual_occurrences.get(reference, (None, ()))
+            if view != expected["targetView"]:
+                errors.append(f'{reference} master view {view!r} != {expected["targetView"]!r}')
+            if expected_members != actual_members:
+                errors.append(f"{reference} native members {actual_members!r} != {expected_members!r}")
         expected_master = (expected["targetLibrary"], expected["targetCell"])
         if (actual["lib"], actual["cell"]) != expected_master:
             errors.append(
@@ -1566,18 +2043,15 @@ def verify_manifest_circuit(
                 )
         for node in expected["nodes"]:
             term = str(node["pinName"])
-            expected_net = str(node["netName"])
-            expected_terms_by_net.setdefault(expected_net, []).append(
-                f"{reference}.{term}"
-            )
-            actual_net = actual.get("terms", {}).get(term)
-            if actual_net is None:
-                errors.append(f"{reference}.{term} is unconnected")
-            else:
-                actual_by_expected_net.setdefault(expected_net, set()).add(actual_net)
-                component_terms.setdefault(expected_net, {}).setdefault(
-                    actual_net, []
-                ).append(f"{reference}.{term}")
+            record(f"{reference}.{term}", str(node["netName"]), actual["terms"].get(term))
+
+    expected_port_nets = {
+        str(item["name"]): str(item["netName"]) for item in prepared_source["ports"]
+    }
+    for name, expected_net in expected_port_nets.items():
+        pin = data["pins"].get(name)
+        if pin is not None:
+            record(f"port {name}", expected_net, pin.get("net"))
 
     for source_net, actual_nets in sorted(actual_by_expected_net.items()):
         if len(actual_nets) != 1:
@@ -1595,28 +2069,29 @@ def verify_manifest_circuit(
             merged_components[actual_net] = sorted(source_nets)
             errors.append(f"source nets {sorted(source_nets)} merged as {actual_net!r}")
 
-    expected_pins = {str(item["name"]) for item in prepared_source["ports"]}
+    expected_pins = set(expected_port_nets)
     missing_pins = sorted(expected_pins - set(data["pins"]))
     if missing_pins:
         errors.append(f"missing pins {missing_pins}")
+    directions = {
+        port["name"]: port["direction"] if native else "inputOutput"
+        for port in prepared_source["ports"]
+    }
     bad_directions = sorted(
-        name
-        for name, pin in data["pins"].items()
-        if name in expected_pins and pin["direction"] != "inputOutput"
+        name for name, pin in data["pins"].items()
+        if name in directions and pin["direction"] != directions[name]
     )
     if bad_directions:
-        errors.append(f"non-inout pins {bad_directions}")
-    expected_port_nets = {
-        str(item["name"]): str(item["netName"])
-        for item in prepared_source["ports"]
-    }
-    bad_port_nets = sorted(
-        f"{name}:{data['pins'][name].get('net')!r}!={net!r}"
-        for name, net in expected_port_nets.items()
-        if name in data["pins"] and data["pins"][name].get("net") != net
-    )
-    if bad_port_nets:
-        errors.append(f"port-net mismatches {bad_port_nets}")
+        description = "port direction mismatches" if native else "non-inout pins"
+        errors.append(f"{description} {bad_directions}")
+    if not native:
+        bad_port_nets = sorted(
+            f"{name}:{data['pins'][name].get('net')!r}!={net!r}"
+            for name, net in expected_port_nets.items()
+            if name in data["pins"] and data["pins"][name].get("net") != net
+        )
+        if bad_port_nets:
+            errors.append(f"port-net mismatches {bad_port_nets}")
     if layout is not None:
         expected_occurrences = Counter(str(item["name"]) for item in layout["ports"])
         bad_occurrences = sorted(
@@ -1627,6 +2102,7 @@ def verify_manifest_circuit(
         if bad_occurrences:
             errors.append(f"port occurrence mismatches {bad_occurrences}")
     errors.extend(parameter_errors)
+    errors.extend(_verify_display_rails(client, result, timeout=timeout))
     return {
         "passed": not errors,
         "errors": errors,
@@ -1641,6 +2117,7 @@ def verify_manifest_circuit(
         "readbackNets": len(data["nets"]),
         "readbackPins": len(data["pins"]),
         "placementsChecked": layout is not None,
+        "displayRailsChecked": len(result.get("displayOnlyRails", [])),
     }
 
 

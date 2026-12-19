@@ -7,7 +7,12 @@ from typing import Iterable
 
 def escape_skill_string(value: str) -> str:
     """Escape a Python string for use inside a SKILL string literal."""
-    return value.replace("\\", "\\\\").replace('"', '\\"')
+    return (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+    )
 
 def q(value: str) -> str:
     """Wrap a Python string as a SKILL string literal (escaped + quoted).
@@ -80,21 +85,31 @@ def open_window(
     view: str = "layout",
     view_type: str | None = None,
     mode: str = "a",
+    show_hierarchy: bool = True,
 ) -> str:
     """Build SKILL to open a Virtuoso window for a target cellview.
 
     Reuses an existing window if one is already open for the same
     lib/cell/view combination, focusing it instead of opening a duplicate.
+
+    With *show_hierarchy*, a layout window that this call opens shows every
+    hierarchy level, as Shift+F does; otherwise instances may be drawn as
+    empty boxes (stop level 0, the Ctrl+F state). A reused window keeps its
+    own display settings.
+
+    Reject mismatched in-memory modes before geOpen. This prevents a modal
+    "Change Edit Mode" prompt and never silently widens a read-only request.
     """
     if mode not in {"r", "a"}:
         raise ValueError("Window opens support r/a mode")
     elib = escape_skill_string(lib)
     ecell = escape_skill_string(cell)
     eview = escape_skill_string(view)
+    emode = escape_skill_string(mode)
     resolved_view_type = view_type or default_view_type_for(view)
     evtype = escape_skill_string(resolved_view_type)
     return (
-        f'let((existing) '
+        f'let((existing window) '
         f'existing = nil '
         f'foreach(w hiGetWindowList() '
         f'  let((cv) '
@@ -106,11 +121,143 @@ def open_window(
         f'if(existing '
         f'  then unless(equal(existing~>cellView~>mode "{mode}") error("window-mode-mismatch\\n")) '
         f'    hiRaiseWindow(existing) window = existing '
-        f'  else window = geOpen(?lib "{elib}" ?cell "{ecell}" '
-        f'    ?view "{eview}" ?viewType "{evtype}" ?mode "{mode}")) '
+        f'  else let((held) '
+        f'    foreach(cv dbGetOpenCellViews() '
+        f'      when(cv~>libName == "{elib}" && cv~>cellName == "{ecell}" '
+        f'           && cv~>viewName == "{eview}" held = cv~>mode)) '
+        f'    when(held && held != "{emode}" error("window-mode-mismatch\\n")) '
+        f'    window = geOpen(?lib "{elib}" ?cell "{ecell}" '
+        f'      ?view "{eview}" ?viewType "{evtype}" '
+        f'      ?mode "{emode}")) '
+        f'{_show_layout_hierarchy("window") if show_hierarchy else ""}) '
         f'unless(window && window~>cellView && equal(window~>cellView~>mode "{mode}") '
         f'  error("window-mode-unavailable\\n")) window)'
     )
+
+
+def _show_layout_hierarchy(window: str) -> str:
+    """SKILL setting a layout window's stop level to the full depth (Shift+F)."""
+    return (
+        f"when({window} && {window}~>cellView "
+        f'&& {window}~>cellView~>cellViewType == "maskLayout" '
+        f"if(isCallable('leSetStopLevelToMaxHierDepth) "
+        f"leSetStopLevelToMaxHierDepth({window}) {window}~>stopLevel = 31) "
+        f"hiRedraw({window})) "
+    )
+
+def _unsaved_action(unsaved: str) -> str:
+    """Handle the caller's ``vbUnsaved`` list without a confirmation dialog."""
+    if unsaved == "refuse":
+        return (
+            'error(sprintf(nil "unsaved cellviews would open a Save Changes dialog; '
+            'save them or pass unsaved=save: %s" '
+            'buildString(mapcar(lambda((x) sprintf(nil "%s/%s/%s" '
+            'x~>libName x~>cellName x~>viewName)) vbUnsaved) " ")))'
+        )
+    if unsaved == "save":
+        return (
+            "foreach(x vbUnsaved unless(dbSave(x) && !dbIsCellViewModified(x) "
+            'error(sprintf(nil "cannot save %s/%s/%s" x~>libName x~>cellName x~>viewName))))'
+        )
+    if unsaved == "discard":
+        # Purging may invalidate another ID in this snapshot. It also clears
+        # undo checkpoints; callers must explicitly choose this policy.
+        return (
+            "foreach(x vbUnsaved when(dbIsId(x) let((vbName) "
+            'vbName = sprintf(nil "%s/%s/%s" x~>libName x~>cellName x~>viewName) '
+            'unless(dbPurge(x) error(sprintf(nil "cannot discard %s" vbName))))))'
+        )
+    raise ValueError('unsaved must be "refuse", "save", or "discard"')
+
+
+def close_windows(
+    lib: str | None = None,
+    cell: str | None = None,
+    view: str | None = None,
+    *,
+    unsaved: str = "refuse",
+) -> str:
+    """Build SKILL closing the cellview windows that match lib/cell/view.
+
+    Closing the last window of a modified cellview opens a modal "Save
+    Changes" dialog that blocks the CIW. With ``unsaved="refuse"`` nothing is
+    closed and the SKILL errors, naming the modified cellviews; with
+    ``unsaved="save"`` they are saved first. ``unsaved="discard"`` explicitly
+    purges modified matching cellviews, invalidating their database handles
+    and clearing undo checkpoints for earlier edits, including other cellviews.
+    A window that closing another
+    one already took away (e.g. a linked Layout XL window) is skipped.
+    Returns the number of windows closed. Filters left as None match all.
+    """
+    handle = _unsaved_action(unsaved)
+    tests = "".join(
+        f' && vbCv~>{attr} == "{escape_skill_string(value)}"'
+        for attr, value in (("libName", lib), ("cellName", cell), ("viewName", view))
+        if value is not None
+    )
+    return (
+        "let((vbCv vbWins vbCvs vbUnsaved (vbClosed 0)) "
+        "vbWins = setof(w hiGetWindowList() "
+        f"(vbCv = w~>cellView){tests}) "
+        "foreach(w vbWins vbCv = w~>cellView "
+        "unless(memq(vbCv vbCvs) vbCvs = cons(vbCv vbCvs))) "
+        "vbUnsaved = setof(x vbCvs dbIsCellViewModified(x)) "
+        f"when(vbUnsaved {handle}) "
+        "foreach(w vbWins "
+        "when(memq(w hiGetWindowList()) && car(errset(hiCloseWindow(w) nil)) "
+        "vbClosed = vbClosed + 1)) "
+        "vbClosed)"
+    )
+
+
+def request_exit(
+    *,
+    display_resources: str,
+    unsaved: str = "refuse",
+    display_path: str | None = None,
+) -> str:
+    """Queue one exit, with explicit treatment of display-resource changes.
+
+    The acknowledgement means queued, not exited. Native exit hooks still
+    run and can cancel or block exit. Recheck cellviews inside the callback
+    so an edit after submission cannot bypass the default refusal.
+    """
+    handle = _unsaved_action(unsaved)
+    if display_resources not in ("save", "discard"):
+        raise ValueError('display_resources must explicitly be "save" or "discard"')
+    if display_resources == "save":
+        if not isinstance(display_path, str) or not display_path.strip() or any(
+            char in display_path for char in "\x00\r\n"
+        ):
+            raise ValueError("saving display resources requires a nonempty display_path")
+        save_display = (
+            f"unless(drDumpDrf({q(display_path)}) "
+            'error("cannot save display resources; exit refused")) '
+        )
+    else:
+        if display_path is not None:
+            raise ValueError("display_path is only used when display_resources=save")
+        save_display = ""
+    collect = "vbUnsaved = setof(x dbGetOpenCellViews() dbIsCellViewModified(x)) "
+    preflight = (
+        f"let((vbUnsaved) {collect}when(vbUnsaved {handle})) "
+        if unsaved == "refuse" else ""
+    )
+    callback = (
+        "let((vbUnsaved vbOldSuppress) "
+        f"{collect}when(vbUnsaved {handle}) {save_display}"
+        'vbOldSuppress = envGetVal("layout" "drmSuppressSaveDialogBox") '
+        "unwindProtect(progn("
+        'unless(envSetVal("layout" "drmSuppressSaveDialogBox" \'boolean t) '
+        'error("cannot configure display-resource exit policy")) '
+        "exit()) "
+        'envSetVal("layout" "drmSuppressSaveDialogBox" \'boolean vbOldSuppress)))'
+    )
+    return (
+        f"progn({preflight}unless(hiRegTimer({q(callback)} 1) "
+        'error("cannot queue Virtuoso exit")) "exit_requested")'
+    )
+
 
 def save_current_cellview(*, target: dict | None = None) -> str:
     """Save successfully or raise; explicit edit targets never fall back to focus."""

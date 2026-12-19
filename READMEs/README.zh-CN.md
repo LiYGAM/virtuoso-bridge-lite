@@ -1,3 +1,8 @@
+> 本分支合并了上游 1.0.0。项目 profile 仍使用固定端口、单独的签名密钥、协议 v3 结果帧和请求账本。
+> 执行结果未知时，用 `request-status`、`request-await` 或 `request-reconcile` 核对原请求，禁止自动重发。
+> 仅非项目 profile 可启用自动实例发现。原有按层预览和目标校验继续使用 `layout_clear_routing`。
+> 上游编辑器清理函数在本分支名为 `layout_clear_editor_shapes`，执行前请核实目标和保存行为。
+
 <p align="center">
   <img src="../assets/banner.svg" alt="virtuoso-bridge-lite" width="100%"/>
 </p>

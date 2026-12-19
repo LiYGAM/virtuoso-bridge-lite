@@ -33,19 +33,27 @@ def _success(output: str) -> VirtuosoResult:
 
 
 def test_check_save_skill_uses_explicit_cellview_and_incremental_log_slices() -> None:
+    from tests.test_layout_edit_target import _balanced
+
     skill = schematic_check_save_diagnostics_skill(
         'my"lib',
         "amp",
         view="schematic",
     )
 
+    assert _balanced(skill)
     assert 'ddGetObj("my\\\"lib" "amp" "schematic")' in skill
     assert skill.index("ddGetObj(") < skill.index("dbOpenCellViewByType(")
     assert 'dbOpenCellViewByType("my\\\"lib" "amp" "schematic"' in skill
     assert "hiGetLogFileName()" in skill
     assert "hiFlushLogFile()" in skill
     assert "vbCheckStart = fileLength(vbLogPath)" in skill
-    assert "fileSeek(vbCheckPort vbCheckStart 0)" in skill
+    assert 'unless(vbCounts && listp(vbCounts) error("schCheck returned nil"))' in skill
+    assert "if(vbCounts car(vbCounts) 0)" not in skill
+    assert "when(vbCheckPort unwindProtect(progn(fileSeek(vbCheckPort vbCheckStart 0)" in skill
+    assert "close(vbCheckPort))))" in skill
+    assert "when(vbSavePort unwindProtect(progn(fileSeek(vbSavePort vbSaveStart 0)" in skill
+    assert "close(vbSavePort)))))" in skill
     assert skill.index("schCheck(vbCv)") < skill.index("dbSave(vbCv)")
     assert "unwindProtect" in skill
     assert "dbClose(vbCv)" in skill
@@ -79,6 +87,27 @@ def test_check_save_returns_codes_counts_and_current_operation_lines() -> None:
     ]
 
 
+def test_check_save_classifies_cds_log_stream_tags() -> None:
+    # As SKILL prints the CDS.log lines: the stream tag's backslash is escaped.
+    lines = (
+        r'"\\o Warning: Floating net \"A\".\n"',
+        r'"\\w ignored setting\n"',
+        r'"\\e cannot open cellview\n"',
+        r'"\\o ordinary chatter\n"',
+        r'"\\i schCheck(cv)\n"',
+    )
+    client = _Client(_success(f'("vbCheckSave" 1 2 t t ({" ".join(lines)}) nil)'))
+
+    result = check_and_save_schematic(client, "LIB", "AMP")
+
+    assert [(item.severity, item.message) for item in result.diagnostics] == [
+        ("warning", 'Warning: Floating net "A".'),
+        ("warning", "ignored setting"),
+        ("error", "cannot open cellview"),
+    ]
+    assert result.check_log_lines[0] == '\\o Warning: Floating net "A".'
+
+
 def test_check_save_keeps_authoritative_count_when_log_text_is_missing() -> None:
     client = _Client(_success('("vbCheckSave" 2 0 t nil nil nil)'))
 
@@ -100,6 +129,25 @@ def test_check_save_reports_db_save_nil() -> None:
     assert result.checked
     assert not result.saved
     assert any(item.source == "dbSave" for item in result.errors)
+
+
+def test_check_save_reports_db_save_nil_even_when_save_logged_warnings() -> None:
+    client = _Client(
+        _success(
+            '("vbCheckSave" 0 0 nil t nil '
+            '("WARNING (DB-270000): read-only warning\\n" "INFO (DB-1): note\\n"))'
+        )
+    )
+
+    result = check_and_save_schematic(client, "LIB", "AMP")
+
+    assert result.status == "save_failed"
+    assert not result.saved
+    assert any(
+        item.source == "dbSave" and item.message == "dbSave returned nil"
+        for item in result.errors
+    )
+    assert any(item.source == "dbSave" and item.code == "DB-270000" for item in result.warnings)
 
 
 def test_check_save_reports_blocking_modal_after_timeout(monkeypatch) -> None:
@@ -185,3 +233,13 @@ def test_check_save_rejects_malformed_protocol_output() -> None:
     assert result.status == "protocol_error"
     assert not result.checked
     assert "complete SKILL list" in result.errors[0].message
+
+
+def test_check_save_preserves_uncertain_bridge_receipt() -> None:
+    metadata = {"outcome": "unknown", "request_handle": {"request_id": "original"}}
+    client = _Client(VirtuosoResult(status=ExecutionStatus.ERROR,
+                                   errors=["response pending"], metadata=metadata))
+    result = check_and_save_schematic(client, "LIB", "AMP")
+    assert not result.ok
+    assert result.request_metadata == metadata
+    assert result.status == "operation_error"

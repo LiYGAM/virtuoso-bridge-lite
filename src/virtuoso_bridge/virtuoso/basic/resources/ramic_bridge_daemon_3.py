@@ -8,16 +8,51 @@ import json
 import threading
 import time
 import errno
-import stat
 import hashlib
-import hmac
 import hmac as _hmac
 import binascii
 import tempfile
-import struct
 import traceback
-import uuid
+
+import stat
 import queue as _queue
+import uuid
+import hmac
+import struct
+
+try:
+    from ramic_owner import OwnerProcess, start_pipe_monitor
+except ImportError:
+    from virtuoso_bridge.virtuoso.basic.resources.ramic_owner import OwnerProcess, start_pipe_monitor
+
+try:
+    from ramic_request_recovery import (
+        DeferredFiles,
+        ExecutionUncertain,
+        REPLY_TAG_PREFIX,
+        RecoverableRequestManager,
+        RequestNotStarted,
+        frame_tag,
+        new_reply_tag,
+        read_response_frame,
+        resynchronize,
+        strip_reply_tag,
+        valid_request_id,
+    )
+except ImportError:
+    from virtuoso_bridge.virtuoso.basic.resources.ramic_request_recovery import (
+        DeferredFiles,
+        ExecutionUncertain,
+        REPLY_TAG_PREFIX,
+        RecoverableRequestManager,
+        RequestNotStarted,
+        frame_tag,
+        new_reply_tag,
+        read_response_frame,
+        resynchronize,
+        strip_reply_tag,
+        valid_request_id,
+    )
 
 # ---------------------------------------------------------------------------
 # Bridge token authentication (wire protocol v1).
@@ -45,8 +80,33 @@ _PROTO = 1
 _REQ_DOMAIN = "vb1-request"
 _RESP_DOMAIN = "vb1-response"
 _HELLO_DOMAIN = "vb1-hello"
+_RECOVERABLE_DOMAIN = "vb1-recoverable"
 _HEX_DIGITS = set("0123456789abcdefABCDEF")
 _TRUTHY = ("1", "true", "yes", "on")
+_CONNECTION_TIMEOUT = 5.0
+_RESPONSE_WRITE_TIMEOUT = 5.0
+_MAX_CONNECTIONS = 8
+_LISTEN_BACKLOG = 64
+_BUSY_REJECT_TIMEOUT = 0.5
+_MAX_BUSY_REJECTORS = 32
+_BUSY_LIMIT_REPLY = b"\x15BusyError: daemon connection limit reached"
+_TRANSIENT_ACCEPT_ERRNOS = frozenset(
+    err for err in (
+        getattr(errno, "EINTR", None),
+        getattr(errno, "ECONNABORTED", None),
+        getattr(errno, "ECONNRESET", None),
+        getattr(errno, "EAGAIN", None),
+        getattr(errno, "EWOULDBLOCK", None),
+        getattr(errno, "EPROTO", None),
+    ) if err is not None
+)
+_RESOURCE_ACCEPT_ERRNOS = frozenset(
+    err for err in (
+        getattr(errno, "EMFILE", None),
+        getattr(errno, "ENFILE", None),
+    ) if err is not None
+)
+_ACCEPT_STOP = object()
 
 
 def _frame(*parts):
@@ -171,7 +231,6 @@ def _load_or_create_token():
     return token
 
 
-# The deployed daemon runs standalone, without the client package.
 _PROJECT_PORTS = {
     "centos7_v231_tsmc28": 65310, "centos7_v231_smic12nm": 65320,
     "rhel9_v261_tsmc28": 65330, "rhel9_v261_tsmc65": 65340,
@@ -204,9 +263,11 @@ def _project_key():
         raise SystemExit("Invalid project signing key")
     return token.lower()
 
-# Server-side replay protection: nonce -> expiry.  Requests are served
-# serially (single accept loop), so a plain dict is safe.
+
+
+# Server-side replay protection: nonce -> expiry, protected across handlers.
 _NONCE_MARK = {}
+_NONCE_LOCK = threading.Lock()
 
 
 def _nonce_cache_max():
@@ -223,7 +284,7 @@ def _nonce_cache_max():
 _NONCE_MARK_MAX = _nonce_cache_max()
 
 
-def _consume_nonce_unlocked(nonce, ttl_seconds):
+def _consume_nonce(nonce, ttl_seconds):
     """Mark *nonce* as used.  Returns "ok", "replay", or "full".
 
     Fail-closed at capacity: when the cache is full even after expiring old
@@ -243,22 +304,18 @@ def _consume_nonce_unlocked(nonce, ttl_seconds):
     return "ok"
 
 
-_NONCE_LOCK = threading.Lock()
-
-def _consume_nonce(nonce, ttl_seconds):
-    # Admission may run concurrently; consuming a nonce is an atomic operation.
-    with _NONCE_LOCK:
-        return _consume_nonce_unlocked(nonce, ttl_seconds)
-
-
-def _auth_error(request_data, kind):
+def _auth_error(request_data, kind, consume_nonce=True):
     """Return an error string for unauthenticated/invalid requests, else None.
 
     *kind* selects the MAC domain: "hello" (capability handshake) or "req"
     (regular SKILL execution).  The MAC covers the complete request for its
     kind, so no field can be tampered with in flight.
     """
+    if kind == "req" and _INSTANCE_LEASE is not None:
+        return "AuthError: registered daemon requires instance-bound execution; update the client"
     if not BRIDGE_TOKEN:
+        if kind in ("recoverable", "bound"):
+            return "AuthError: recoverable requests require bridge token authentication"
         return None
     nonce = request_data.get("nonce")
     mac = request_data.get("mac")
@@ -277,6 +334,33 @@ def _auth_error(request_data, kind):
     if kind == "hello":
         expected = _mac_hex(_HELLO_DOMAIN, str(proto), nonce)
         ttl = 300.0
+    elif kind == "recoverable":
+        op = request_data.get("op")
+        request_id = request_data.get("request_id")
+        daemon_instance = request_data.get("daemon_instance")
+        if op not in ("submit", "receipt"):
+            return "AuthError: invalid recoverable operation"
+        if not isinstance(request_id, str):
+            return "AuthError: invalid request_id field"
+        if not isinstance(daemon_instance, str):
+            return "AuthError: invalid daemon_instance field"
+        skill = request_data.get("skill", "")
+        if op == "receipt":
+            if skill not in (None, ""):
+                return "AuthError: receipt skill field must be empty"
+            skill = ""
+        elif not isinstance(skill, str):
+            return "AuthError: invalid skill field"
+        expected = _mac_hex(
+            _RECOVERABLE_DOMAIN,
+            str(proto),
+            nonce,
+            op,
+            request_id,
+            daemon_instance,
+            skill,
+        )
+        ttl = 300.0
     else:
         try:
             timeout = float(request_data.get("timeout"))
@@ -285,38 +369,51 @@ def _auth_error(request_data, kind):
         skill = request_data.get("skill")
         if not isinstance(skill, str):
             return "AuthError: invalid skill field"
-        expected = _mac_hex(
-            _REQ_DOMAIN, str(proto), nonce, "%.6f" % timeout, skill
-        )
-        # V3 uses a separate MAC domain for the entire request. Removing
-        # every v3 field cannot downgrade the same signature to signed v1.
+        if kind == "bound":
+            instance = request_data.get("daemon_instance")
+            if not isinstance(instance, str) or not _is_hex_token(instance, 32, 32):
+                return "AuthError: invalid daemon_instance field"
+            expected = _mac_hex(
+                "vb1-execute", str(proto), nonce, instance, "%.6f" % timeout, skill
+            )
+        else:
+            expected = _mac_hex(
+                _REQ_DOMAIN, str(proto), nonce, "%.6f" % timeout, skill
+            )
         if request_data.get("protocol_version") == 3 or "frame_mac" in request_data:
+            if kind == "bound":
+                return "AuthError: incompatible execution domains"
             canonical = json.dumps(
                 dict((key, value) for key, value in request_data.items()
                      if key not in ("mac", "frame_mac", "auth_token")),
                 sort_keys=True, separators=(",", ":"), ensure_ascii=True,
             )
             expected = _mac_hex("vb3-request", canonical)
+            if ((_INSTANCE_LEASE or "daemon_instance" in request_data)
+                    and request_data.get("daemon_instance") != _RECOVERY.instance_id):
+                return "AuthError: daemon_instance mismatch; request was not executed"
         ttl = timeout
     if not _hmac.compare_digest(expected, str(mac).lower()):
-        if PROJECT:
-            return "AuthError: check project identity and pending requests"
         return (
             "AuthError: bridge token mismatch - the daemon on this port "
-            "belongs to a different user (or the token was rotated); run "
-            "`virtuoso-bridge restart` after RBStop()"
+            "belongs to a different user (or the token was rotated); verify "
+            "the intended account and endpoint before changing credentials or restarting"
         )
-    verdict = _consume_nonce(nonce, ttl)
-    if verdict == "replay":
-        return (
-            "AuthError: replayed request nonce - rejected by server-side "
-            "replay protection"
-        )
-    if verdict == "full":
-        return (
-            "AuthError: nonce cache at capacity - request rejected "
-            "(fail-closed; retry shortly)"
-        )
+    if kind == "bound" and request_data["daemon_instance"] != _RECOVERY.instance_id:
+        return "AuthError: daemon_instance mismatch; request was not executed"
+    if consume_nonce:
+        with _NONCE_LOCK:
+            verdict = _consume_nonce(nonce, ttl)
+        if verdict == "replay":
+            return (
+                "AuthError: replayed request nonce - rejected by server-side "
+                "replay protection"
+            )
+        if verdict == "full":
+            return (
+                "AuthError: nonce cache at capacity - request rejected "
+                "(fail-closed; retry shortly)"
+            )
     if proto != _PROTO:
         return "AuthError: protocol version mismatch (daemon speaks v1)"
     return None
@@ -329,9 +426,17 @@ def _capabilities_body():
             "proto": _PROTO,
             "auth": "on" if BRIDGE_TOKEN else "off",
             "daemon": "ramic-bridge",
+            "build": "instance-discovery-3",
             "virtuoso_pid": virtuoso_pid,
-            **({"profile": PROFILE} if PROJECT else {}),
-            "bridge_protocol_versions": list(PROTOCOL_VERSIONS),
+            "profile": PROFILE if PROJECT else None,
+            "bridge_protocol_versions": [] if _INSTANCE_LEASE else list(PROTOCOL_VERSIONS),
+            "instance_record": _INSTANCE_LEASE.metadata if _INSTANCE_LEASE else None,
+            "recoverable_requests": 1 if BRIDGE_TOKEN and not PROJECT else 0,
+            "instance_bound_requests": 1 if BRIDGE_TOKEN else 0,
+            "reply_tags": 1 if _REPLY_TAGS else 0,
+            "daemon_instance": _RECOVERY.instance_id,
+            "server_time_ms": int(time.time() * 1000),
+            "lane": _RECOVERY.lane_state(),
         }
     )
 
@@ -889,17 +994,23 @@ def _record_duplicate(request_id, replayed):
         _REQUESTS[request_id] = entry
         _write_request_state()
 
-# Get Virtuoso's PID (grandparent: virtuoso -> sh -> this daemon)
+
+
+_INSTANCE_LEASE = None
+
+timeout_flag = False
+
+# Get Virtuoso's PID (grandparent: virtuoso -> sh -> this daemon).
+# /proc is Linux-only and psutil is optional, so degrade gracefully: the
+# Legacy PID inference is diagnostic only; signals require verified ownership.
+# The daemon must still boot on kernels without /proc (e.g. macOS).
 def _resolve_virtuoso_pid():
-    if PROJECT:
-        pid = int(os.environ["VIRTUOSO_BRIDGE_PID"])
-        ancestor = os.getppid()
-        for _ in range(8):
-            if ancestor == pid and os.readlink("/proc/%d/exe" % pid).endswith("/virtuoso"):
-                return pid, "verified-launcher"
-            with open("/proc/%d/stat" % ancestor) as handle:
-                ancestor = int(handle.read().rsplit(")", 1)[1].split()[1])
-        raise SystemExit("Project CIW ancestry mismatch")
+    owner = os.environ.get("RB_VIRTUOSO_PID")
+    if owner is not None:
+        pid = int(owner)
+        if pid <= 1:
+            raise ValueError("RB_VIRTUOSO_PID must identify a Virtuoso process")
+        return pid, "explicit"
     try:
         import psutil
 
@@ -921,10 +1032,12 @@ def _resolve_virtuoso_pid():
 
 
 virtuoso_pid, _pid_source = _resolve_virtuoso_pid()
+_owner = (OwnerProcess(virtuoso_pid, os.environ.get("RB_VIRTUOSO_BOOT_ID"))
+          if _pid_source == "explicit" else None)
 if _pid_source == "getppid":
     sys.stderr.write(
-        "[RB-pid] WARNING: no /proc and no psutil; watchdog falls back to "
-        "the direct parent PID %d (timeout interrupts may be imprecise)\n"
+        "[RB-pid] WARNING: no /proc and no psutil; diagnostic PID falls back to "
+        "the direct parent PID %d; unverified timeout signals are disabled\n"
         % virtuoso_pid
     )
     sys.stderr.flush()
@@ -938,11 +1051,17 @@ stdout_fd = sys.stdout.fileno()
 stdout_fl = _fcntl_or_die(stdout_fd, _f_getfl)
 _fcntl_or_die(stdout_fd, _f_setfl, stdout_fl & ~_o_nonblock)
 
+_RECOVERY = RecoverableRequestManager()
+# Set by a CIW handler that echoes reply tags (ramic_bridge.il); a daemon
+# started by an older handler keeps untagged, in-order replies.
+_REPLY_TAGS = os.environ.get("RB_REPLY_TAGS") == "1"
+
+
 def _safe_sendall(conn, data):
     try:
-        conn.settimeout(_CLIENT_WRITE_TIMEOUT_SECONDS)
+        conn.settimeout(min(_CLIENT_WRITE_TIMEOUT_SECONDS, _RESPONSE_WRITE_TIMEOUT))
         conn.sendall(data)
-    except (OSError, socket.timeout):
+    except OSError:
         pass
 
 
@@ -956,12 +1075,260 @@ def _safe_close_connection(conn):
     except OSError:
         pass
 
+def watchdog_callback(expired, finished, completion_lock):
+    # Timer.cancel() cannot stop a callback that already started. Keep the
+    # decision inside the same lock used before releasing the lane. The
+    # request is not interrupted: SIGINT cannot dismiss a modal dialog and
+    # only made the lane unusable. The reader gives up instead, the lane is
+    # poisoned and resynchronized once Virtuoso answers again.
+    with completion_lock:
+        if finished.is_set() or expired.is_set():
+            return
+        expired.set()
+
+def _read_legacy_reply(start_ok=0x02, start_err=0x15, end=0x1e):
+    """Read one framed response, distinguishing would-block, EOF and timeout."""
+    result = bytearray()
+    while not timeout_flag:
+        try:
+            ch = sys.stdin.buffer.read(1)
+        except IOError as e:
+            if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise
+            ch = None
+        if ch is None:
+            # Buffered nonblocking streams may return None rather than EAGAIN.
+            time.sleep(0.001)
+            continue
+        if ch == b"":
+            return b"\x15EOFError: Virtuoso response pipe closed"
+        if not result:
+            if ch[0] in (start_ok, start_err):
+                result.extend(ch)
+        elif ch[0] == end:
+            return result
+        else:
+            result.extend(ch)
+    return b"\x15TimeoutError"
+
+
+def _recv_request(conn, timeout=None):
+    clock = getattr(time, "monotonic", time.time)
+    budget = _CONNECTION_TIMEOUT if timeout is None else float(timeout)
+    deadline = clock() + budget
+    chunks = []
+    total = 0
+    while True:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise socket.timeout("request read budget exhausted")
+        conn.settimeout(remaining)
+        chunk = conn.recv(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > _MAX_REQUEST_BYTES:
+            raise ValueError("request exceeds the size limit")
+        chunks.append(chunk)
+    if not chunks:
+        raise ValueError("empty request")
+    return b"".join(chunks)
+
+
+def _signed_response(request_nonce, raw):
+    if BRIDGE_TOKEN and request_nonce:
+        resp_mac = _mac_hex(
+            _RESP_DOMAIN, str(request_nonce), raw[:1], raw[1:]
+        )
+        return raw[:1] + resp_mac.encode("ascii") + raw[1:]
+    return raw
+
+
+def _send_recovery_reply(conn, request_nonce, payload):
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    _safe_sendall(conn, _signed_response(request_nonce, b"\x02" + body))
+
+
+# Multi-line, comment-bearing, CR-containing, or long (>2048-byte) code is
+# loaded from a temp file because the IPC channel is line-buffered, inline
+# progn(...) wrapping cannot safely enclose trailing ';' SKILL comments, and
+# single-line payloads above cdsServIpc's chunk size split mid-expression.
+# An error raised inside a loaded file reaches the caller only as load's own
+# "error while loading file ... at line N"; the real message is printed to
+# the CIW alone. So the file runs the code under errset, and the command
+# re-raises the captured error after load() returns, outside the file.
+_INLINE_SKILL_MAX_BYTES = 2048
+_MULTILINE_PREFIX = "_vb_eval_ok = errset(progn(\n"
+_MULTILINE_SUFFIX = "\n) t)\n_vb_eval_err = unless(_vb_eval_ok errset.errset)\n"
+_MULTILINE_RESULT = (
+    'if(_vb_eval_err then let((m) m = nth(4 _vb_eval_err) '
+    'error("%s" if(and(m stringp(car(m))) '
+    'strcat(if(substring(car(m) 1 8) == "*Error* " substring(car(m) 9) car(m)) '
+    'if(cdr(m) strcat(" - " buildString(mapcar(lambda((x) sprintf(nil "%L" x)) cdr(m)) " ")) "")) '
+    'sprintf(nil "%L" _vb_eval_err)))) else car(_vb_eval_ok))'
+)
+
+
+def _prepare_skill(skill_code, tag=None):
+    tmp_il_path = None
+    try:
+        if (
+            "\n" in skill_code
+            or "\r" in skill_code
+            or ";" in skill_code
+            or len(skill_code.encode("utf-8")) > _INLINE_SKILL_MAX_BYTES
+        ):
+            fd, tmp_il_path = tempfile.mkstemp(suffix=".il", prefix="vb_eval_")
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                handle.write(_MULTILINE_PREFIX + skill_code + _MULTILINE_SUFFIX)
+            escaped_path = tmp_il_path.replace("\\", "/")
+            send_code = (
+                f'_vb_eval_ok = _vb_eval_err = nil load("{escaped_path}") hiFlush() '
+                f"{_MULTILINE_RESULT}\n"
+            )
+        else:
+            send_code = f'let(((__vb_r progn({skill_code}))) hiFlush() __vb_r)\n'
+        if tag is not None:
+            send_code = REPLY_TAG_PREFIX + tag + " " + send_code
+        return send_code.encode("utf-8"), tmp_il_path
+    except Exception as exc:
+        if tmp_il_path:
+            try:
+                os.unlink(tmp_il_path)
+            except OSError:
+                pass
+        raise RequestNotStarted("could not prepare SKILL request: %s" % exc)
+
+
+# Temp files of requests whose reply was never read; Virtuoso may still
+# load() them once the CIW is unblocked.
+_DEFERRED_FILES = DeferredFiles()
+
+
+def _transmit_and_read(skill_code, watchdog_seconds=None):
+    tag = new_reply_tag() if _REPLY_TAGS else None
+    send_bytes, tmp_il_path = _prepare_skill(skill_code, tag)
+    timer = None
+    expired = None
+    finished = None
+    completion_lock = None
+    transmitted = False
+    answered = False
+    try:
+        try:
+            written = sys.stdout.buffer.write(send_bytes)
+            if written is not None and written != len(send_bytes):
+                if written == 0:
+                    raise RequestNotStarted("SKILL request was not transmitted")
+                raise ExecutionUncertain("SKILL request was only partially transmitted")
+            sys.stdout.buffer.flush()
+        except RequestNotStarted:
+            raise
+        except ExecutionUncertain:
+            raise
+        except Exception as exc:
+            raise ExecutionUncertain("SKILL transmission failed: %s" % exc)
+        transmitted = True
+
+        if watchdog_seconds is not None:
+            expired = threading.Event()
+            finished = threading.Event()
+            completion_lock = threading.Lock()
+            timer = threading.Timer(
+                float(watchdog_seconds), watchdog_callback,
+                args=(expired, finished, completion_lock)
+            )
+            timer.daemon = True
+            timer.start()
+
+        def read_one():
+            if expired is not None and expired.is_set():
+                raise ExecutionUncertain(
+                    "SKILL did not answer within the request timeout"
+                )
+            return sys.stdin.buffer.read(1)
+
+        while True:
+            response = read_response_frame(read_one)
+            if tag is None:
+                break
+            untagged = strip_reply_tag(response, tag)
+            if untagged is not None:
+                response = untagged
+                break
+            # The late reply of an earlier request that was given up on.
+            _DEFERRED_FILES.release(frame_tag(response))
+        answered = True
+        if completion_lock is not None:
+            with completion_lock:
+                finished.set()
+                if expired.is_set():
+                    raise ExecutionUncertain(
+                        "SKILL answered just as the request timed out"
+                    )
+        return response
+    finally:
+        if completion_lock is not None:
+            with completion_lock:
+                finished.set()
+        if timer is not None:
+            timer.cancel()
+        if tmp_il_path and transmitted and not answered:
+            _DEFERRED_FILES.add(tmp_il_path, tag)
+        elif tmp_il_path:
+            try:
+                os.unlink(tmp_il_path)
+            except OSError:
+                pass
+
+
+def _send_resync_probe(probe):
+    send_bytes, _tmp_il_path = _prepare_skill(
+        probe, new_reply_tag() if _REPLY_TAGS else None)
+    sys.stdout.buffer.write(send_bytes)
+    sys.stdout.buffer.flush()
+
+
+def _resync_lane():
+    def read_one():
+        chunk = sys.stdin.buffer.read(1)
+        if chunk:
+            _DEFERRED_FILES.observe(chunk)
+        return chunk
+
+    try:
+        return resynchronize(_send_resync_probe, read_one)
+    finally:
+        # Untagged replies stay in order: the probe is answered after
+        # every earlier load().
+        _DEFERRED_FILES.release_untagged()
+
+
+_RECOVERY.set_resync(_resync_lane)
+
+
+def _execute_recoverable(skill_code):
+    global _RB_CALLS, _RB_ERRORS
+    success = False
+    try:
+        raw = _transmit_and_read(skill_code)
+        try:
+            result = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ExecutionUncertain("Virtuoso response is not valid UTF-8: %s" % exc)
+        success = raw[:1] == b"\x02"
+        return result
+    finally:
+        _RB_CALLS += 1
+        if not success:
+            _RB_ERRORS += 1
+        _emit_stat()
 
 def late_wait_warning_callback(request_id, request_generation, late_wait_event):
     late_wait_event.set()
     return _mark_request_late_waiting(request_id, request_generation)
 
-def watchdog_callback(request_id, request_generation, timed_out_event):
+def _ledger_watchdog(request_id, request_generation, timed_out_event):
     """Mark the request timed out without asynchronously interrupting CIW.
 
     SIGINT can unwind RBIpcDataHandler before it writes a framed response,
@@ -971,7 +1338,6 @@ def watchdog_callback(request_id, request_generation, timed_out_event):
     """
     timed_out_event.set()
     _mark_request_timed_out(request_id, request_generation)
-
 
 def _receive_request(conn):
     deadline = _monotonic() + _REQUEST_READ_TIMEOUT_SECONDS
@@ -1035,7 +1401,7 @@ def _validate_request(request_data):
 
 
 def read_until_delimiter(
-    deadline,
+    deadline=None,
     max_response_bytes=None,
     start_ok=0x02,
     start_err=0x15,
@@ -1049,6 +1415,8 @@ def read_until_delimiter(
     another request or that late response will be mistaken for the next one.
 
     """
+    if deadline is None and late_wait_callback is None:
+        return _read_legacy_reply()
     late_wait_notified = False
 
     if max_response_bytes is None:
@@ -1187,6 +1555,10 @@ def _authenticate_connection(conn, request):
                     or request.get("profile") != PROFILE or request.get("virtuoso_pid") != virtuoso_pid):
         _safe_sendall(conn, b"\x15AuthError: signed project frame required")
         return conn, request, True
+    if request.get("op") not in (None, "execute"):
+        raise RequestProtocolError("INVALID_EXECUTION_OPERATION")
+    if _INSTANCE_LEASE:
+        raise RequestProtocolError("INSTANCE_BINDING_REQUIRED")
     if AUTH_TOKEN and request.get("auth_token"):
         return conn, request, False
     error = _auth_error(request, "req")
@@ -1214,7 +1586,7 @@ def _authenticate_connection(conn, request):
     return conn, request, False
 
 
-def _admit_external_connection(conn, addr):
+def _admit_external_connection(conn, addr, request_data=None):
     """Validate and enqueue one request without touching the CIW stream."""
     global _REJECTED_BUSY_COUNT, _EXCLUSIVE_REQUEST_ID
     global _EXCLUSIVE_REQUEST_GENERATION
@@ -1225,8 +1597,8 @@ def _admit_external_connection(conn, addr):
         if _RETIRE_EVENT.is_set():
             _safe_sendall(conn, b"\x15BRIDGE_RETIRED")
             return False
-        data = _receive_request(conn)
-        request_data = json.loads(data.decode("utf-8"))
+        if request_data is None:
+            request_data = json.loads(_receive_request(conn).decode("utf-8"))
         conn, request_data, completed = _authenticate_connection(conn, request_data)
         if completed:
             return False
@@ -1250,6 +1622,9 @@ def _admit_external_connection(conn, addr):
         request_digest = hashlib.sha256(
             (operation_class + "\x00" + skill_code).encode("utf-8")
         ).hexdigest()
+        if not PROJECT and _RECOVERY.lane_state().get("detail") == "recoverable":
+            _safe_sendall(conn, _busy_response(protocol_version, request_id, request_digest))
+            return False
         request_generation = uuid.uuid4().hex
         admitted = (
             conn,
@@ -1438,7 +1813,7 @@ def _expire_queued_request(request_id, generation, operation_class, protocol, di
         _safe_sendall(conn, response)
 
 
-def handle_external_connection(admitted):
+def _execute_admitted(admitted):
     (
         conn,
         addr,
@@ -1455,7 +1830,9 @@ def handle_external_connection(admitted):
     watchdog_timer = None
     timed_out_event = threading.Event()
     late_wait_event = threading.Event()
-    tmp_il_path = None
+    warning_timer = None
+    lane_owned = False
+    poison = None
 
     try:
         if _monotonic() >= deadline:
@@ -1469,53 +1846,47 @@ def handle_external_connection(admitted):
             ))
             return
 
-        # Clear stdin buffer before writing
-        while True:
-            try:
-                ch = sys.stdin.buffer.read(1)
-                if not ch:
-                    break
-            except IOError:
-                break
-
-        # Multi-line SKILL: write to temp file and load() it.
-        # This preserves comments (;) which would break single-line flattening.
-        # We wrap the code so the return value is captured in a global variable,
-        # because load() itself only returns t, not the last expression's value.
-        if "\n" in skill_code:
-            import tempfile
-            fd, tmp_il_path = tempfile.mkstemp(suffix=".il", prefix="vb_eval_")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(f"_vb_eval_result = progn(\n{skill_code}\n)\n")
-            escaped_path = tmp_il_path.replace("\\", "/")
-            send_code = f'load("{escaped_path}") hiFlush() _vb_eval_result\n'
-        else:
-            send_code = f'let(((__vb_r {skill_code})) hiFlush() __vb_r)\n'
-
+        lane_owned, diagnostic = _RECOVERY.try_begin_legacy()
+        if not lane_owned:
+            _finalize_request(request_id, request_generation, "expired_before_dispatch", finished_at_epoch=time.time())
+            _safe_sendall(conn, _busy_response(protocol_version, request_id, request_digest))
+            return
         remaining = deadline - _monotonic()
         if remaining <= 0:
             _expire_queued_request(request_id, request_generation, operation_class,
                                    protocol_version, request_digest, conn)
             return
-        sys.stdout.buffer.write(send_code.encode("utf-8"))
-        sys.stdout.buffer.flush()
-
         # Start watchdog timer
         watchdog_timer = threading.Timer(
             remaining,
-            watchdog_callback,
+            _ledger_watchdog,
             args=(request_id, request_generation, timed_out_event),
         )
         watchdog_timer.daemon = True
         watchdog_timer.start()
 
-        drain_deadline = deadline + _RESPONSE_DRAIN_WARNING_SECONDS
-        returnData, response_too_large, response_bytes_seen = read_until_delimiter(
-            drain_deadline,
-            late_wait_callback=lambda: late_wait_warning_callback(
-                request_id, request_generation, late_wait_event
-            ),
+        warning_timer = threading.Timer(
+            remaining + _RESPONSE_DRAIN_WARNING_SECONDS, late_wait_warning_callback,
+            args=(request_id, request_generation, late_wait_event),
         )
+        warning_timer.daemon = True
+        warning_timer.start()
+        # Drain late replies without interrupting or replaying the original command.
+        try:
+            returnData = _transmit_and_read(skill_code)
+        except RequestNotStarted:
+            raise
+        except Exception as exc:
+            poison = str(exc) or "unknown ledger execution"
+            _finalize_request(request_id, request_generation, "transport_unknown",
+                              finished_at_epoch=time.time())
+            _safe_sendall(conn, _format_client_response(
+                protocol_version, request_id, "transport_unknown", "NAK",
+                poison, request_digest_sha256=request_digest,
+            ))
+            return
+        response_bytes_seen = len(returnData) - 1
+        response_too_large = len(returnData) > _MAX_RESPONSE_BYTES
         was_timed_out = timed_out_event.is_set() or late_wait_event.is_set()
         watchdog_timer.cancel()
 
@@ -1599,12 +1970,6 @@ def handle_external_connection(admitted):
             _RB_ERRORS += 1
         _emit_stat()
 
-        # Clean up temp file if we used one
-        if tmp_il_path:
-            try:
-                os.unlink(tmp_il_path)
-            except OSError:
-                pass
 
     except RequestProtocolError as e:
         _safe_sendall(conn, ("\x15%s" % e).encode("utf-8"))
@@ -1657,13 +2022,12 @@ def handle_external_connection(admitted):
             request_digest_sha256=(request_digest if "request_digest" in locals() else None),
         ))
     finally:
+        if lane_owned:
+            _RECOVERY.finish_legacy(poison)
+        if warning_timer:
+            warning_timer.cancel()
         if watchdog_timer:
             watchdog_timer.cancel()
-        if tmp_il_path:
-            try:
-                os.unlink(tmp_il_path)
-            except OSError:
-                pass
         _safe_close_connection(conn)
 
 
@@ -1707,38 +2071,257 @@ def _request_worker():
         request_id = admitted[4] if len(admitted) > 4 else None
         request_generation = admitted[8] if len(admitted) > 8 else None
         try:
-            handle_external_connection(admitted)
+            _execute_admitted(admitted)
         except BaseException:
             traceback.print_exc()
         finally:
             _finish_exclusive_request(request_id, request_generation)
             _REQUEST_QUEUE.task_done()
 
+
+
+def handle_external_connection(conn, addr):
+    queued = False
+    try:
+        data = _recv_request(conn)
+        request_data = json.loads(data.decode("utf-8"))
+        if PROJECT or "protocol_version" in request_data or "frame_mac" in request_data or "auth_token" in request_data:
+            queued = _admit_external_connection(conn, addr, request_data)
+            return
+        request_nonce = request_data.get("nonce")
+
+        # Capability handshake: describe this daemon WITHOUT executing
+        # anything (the request carries no "skill" field, so even a
+        # pre-token daemon cannot act on it -- it fails with a NAK and
+        # the client learns the skew before its first real command).
+        if request_data.get("op") == "hello":
+            auth_error = _auth_error(request_data, "hello")
+            if BRIDGE_TOKEN:
+                if auth_error:
+                    _safe_sendall(conn, ("\x15" + auth_error).encode("utf-8"))
+                    return
+                body = _capabilities_body().encode("utf-8")
+                resp_mac = _mac_hex(_RESP_DOMAIN, str(request_nonce), b"\x02", body)
+                _safe_sendall(conn, b"\x02" + resp_mac.encode("ascii") + body)
+            else:
+                _safe_sendall(conn, b"\x02" + _capabilities_body().encode("utf-8"))
+            return
+
+        if request_data.get("op") in ("submit", "receipt"):
+            auth_error = _auth_error(request_data, "recoverable")
+            if auth_error:
+                _safe_sendall(conn, ("\x15" + auth_error).encode("utf-8"))
+                return
+            request_id = request_data.get("request_id")
+            if not valid_request_id(request_id):
+                reply = {
+                    "request_id": request_id if isinstance(request_id, str) else "",
+                    "daemon_instance": _RECOVERY.instance_id,
+                    "state": "rejected",
+                    "diagnostic": "request_id must be exactly 32 lowercase hex characters",
+                }
+            elif request_data.get("daemon_instance") != _RECOVERY.instance_id:
+                reply = {
+                    "request_id": request_id,
+                    "daemon_instance": _RECOVERY.instance_id,
+                    "state": "rejected",
+                    "diagnostic": "daemon_instance mismatch; request was not executed",
+                }
+            elif request_data["op"] == "receipt":
+                reply = _RECOVERY.receipt(request_id)
+            else:
+                reply = _RECOVERY.submit(
+                    request_id, request_data["skill"], _execute_recoverable
+                )
+                # A client may let the reply wait briefly for a quick result.
+                wait_ms = request_data.get("wait_ms")
+                if (reply.get("state") == "running" and isinstance(wait_ms, int)
+                        and not isinstance(wait_ms, bool) and wait_ms > 0):
+                    reply = _RECOVERY.wait(request_id, wait_ms / 1000.0)
+            _send_recovery_reply(conn, request_nonce, reply)
+            return
+
+        auth_error = _auth_error(request_data, "bound" if request_data.get("op") == "execute" else "req")
+        if auth_error:
+            # Unauthenticated or foreign client: refuse without executing.
+            _safe_sendall(conn, ("\x15" + auth_error).encode("utf-8"))
+            return
+
+        acquired, diagnostic = _RECOVERY.try_begin_legacy()
+        if not acquired:
+            return_data = ("\x15BusyError: " + diagnostic).encode("utf-8")
+            _safe_sendall(conn, _signed_response(request_nonce, return_data))
+            return
+
+        poison = None
+        try:
+            return_data = _transmit_and_read(
+                request_data["skill"], request_data["timeout"]
+            )
+        except RequestNotStarted as exc:
+            return_data = ("\x15" + str(exc)).encode("utf-8")
+        except ExecutionUncertain as exc:
+            poison = str(exc) or "legacy execution outcome is unknown"
+            return_data = ("\x15" + poison).encode("utf-8")
+        except Exception as exc:
+            poison = "unexpected legacy failure after possible transmission: %s" % exc
+            return_data = ("\x15" + poison).encode("utf-8")
+        finally:
+            _RECOVERY.finish_legacy(poison)
+
+        _safe_sendall(conn, _signed_response(request_nonce, return_data))
+
+        # Stats: count this call and tag as error if SKILL sent NAK
+        # (0x15) or the response is empty/malformed.  Throttled emit
+        # below pushes the totals to SKILL via stderr.
+        global _RB_CALLS, _RB_ERRORS
+        _RB_CALLS += 1
+        if not return_data or return_data[:1] != b"\x02":
+            _RB_ERRORS += 1
+        _emit_stat()
+
+    except json.JSONDecodeError as e:
+        _safe_sendall(conn, f"\x15JSONDecodeError: {e}".encode("utf-8"))
+    except socket.timeout:
+        _safe_sendall(conn, b"\x15TimeoutError: incomplete request")
+    except Exception as e:
+        traceback.print_exc()
+        _safe_sendall(conn, f"\x15{e}".encode("utf-8"))
+    finally:
+        if not queued:
+            _safe_close_connection(conn)
+
+
+def _request_auth_kind(request_data):
+    op = request_data.get("op")
+    if op == "hello":
+        return "hello"
+    if op in ("submit", "receipt"):
+        return "recoverable"
+    if op == "execute":
+        return "bound"
+    return "req"
+
+
+def _reject_connection_limit(conn, reject_slots):
+    """Reply to overflow connections without consuming a worker slot or nonce.
+
+    Under token auth, read the request with a short bounded timeout and sign
+    the BusyError only after verifying the client's request MAC so legitimate
+    clients retry instead of hitting DaemonAuthError while unauthorized peers
+    never receive a signed frame.
+    """
+    try:
+        try:
+            data = _recv_request(conn, timeout=_BUSY_REJECT_TIMEOUT)
+            request_data = json.loads(data.decode("utf-8"))
+        except Exception:
+            if not BRIDGE_TOKEN:
+                _safe_sendall(conn, _BUSY_LIMIT_REPLY)
+            return
+        if not BRIDGE_TOKEN:
+            _safe_sendall(conn, _BUSY_LIMIT_REPLY)
+            return
+        if not isinstance(request_data, dict):
+            return
+        kind = _request_auth_kind(request_data)
+        auth_error = _auth_error(request_data, kind, consume_nonce=False)
+        if auth_error:
+            _safe_sendall(conn, ("\x15" + auth_error).encode("utf-8"))
+            return
+        request_nonce = request_data.get("nonce")
+        _safe_sendall(conn, _signed_response(request_nonce, _BUSY_LIMIT_REPLY))
+    finally:
+        _safe_close_connection(conn)
+        reject_slots.release()
+
+
+def _dispatch_overflow_connection(conn, reject_slots):
+    """Handle a connection accepted while all worker slots are occupied."""
+    if reject_slots.acquire(False):
+        rejector = threading.Thread(
+            target=_reject_connection_limit,
+            args=(conn, reject_slots),
+            name="ramic-busy-reject",
+        )
+        rejector.daemon = True
+        try:
+            rejector.start()
+            return
+        except Exception:
+            reject_slots.release()
+    if not BRIDGE_TOKEN:
+        _safe_sendall(conn, _BUSY_LIMIT_REPLY)
+    _safe_close_connection(conn)
+
+
+def _accept_next(server_sock):
+    """Accept one client socket, surviving transient errors without crashing."""
+    try:
+        return server_sock.accept()
+    except socket.timeout:
+        return None
+    except OSError as exc:
+        err = getattr(exc, "errno", None)
+        if err is None and exc.args and isinstance(exc.args[0], int):
+            err = exc.args[0]
+        if err in _TRANSIENT_ACCEPT_ERRNOS:
+            try:
+                sys.stderr.write("[RB-accept] transient accept error (%s); continuing\n" % (exc,))
+                sys.stderr.flush()
+            except Exception:
+                pass
+            return None
+        if err in _RESOURCE_ACCEPT_ERRNOS:
+            try:
+                sys.stderr.write("[RB-accept] fd limit reached (%s); backing off\n" % (exc,))
+                sys.stderr.flush()
+            except Exception:
+                pass
+            time.sleep(0.05)
+            return None
+        try:
+            sys.stderr.write("[RB-accept] fatal accept error (%s); stopping listener\n" % (exc,))
+            sys.stderr.flush()
+        except Exception:
+            pass
+        return _ACCEPT_STOP
+
+
+def _connection_thread(conn, addr, slots):
+    try:
+        handle_external_connection(conn, addr)
+    finally:
+        slots.release()
+
 def start_server():
-    if AUTH_TOKEN_FILE and not AUTH_TOKEN:
-        sys.stderr.write("ERROR: daemon auth token file is missing or empty.\n")
-        sys.exit(2)
-    heartbeat = threading.Thread(target=_heartbeat_loop, name="bridge-heartbeat")
-    heartbeat.daemon = True
-    heartbeat.start()
-    worker = threading.Thread(target=_request_worker, name="bridge-ciw-worker")
-    worker.daemon = True
-    worker.start()
-    _write_request_state()
+    global PORT, _INSTANCE_LEASE
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            s.bind((HOST, PORT))
-        except OSError as e:
-            if e.errno == errno.EADDRINUSE:
-                sys.stderr.write(f"ERROR: Port {PORT} is already in use. Another daemon may be running.\n")
-                sys.exit(1)
-            raise
-        # CIW execution remains deliberately serial.  A small backlog lets
-        # healthy clients queue while a half-open sender is bounded by the
-        # per-connection request-read deadline above.
-        s.listen(8)
-        s.settimeout(1.0)
+        if not PROJECT and (PORT == 0 or os.environ.get("RB_AUTO_PORT") == "1"):
+            try:
+                from ramic_registry import bind_instance
+            except ImportError:
+                from virtuoso_bridge.virtuoso.basic.resources.ramic_registry import bind_instance
+            try:
+                _INSTANCE_LEASE = bind_instance(
+                    s, HOST, PORT, pid=virtuoso_pid, backlog=_LISTEN_BACKLOG,
+                    work_dir=os.environ.get("RB_VIRTUOSO_WORK_DIR") or os.getcwd())
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    sys.stderr.write("ERROR: Requested port is already in use; clear the explicit fixed-port request or choose a free port.\n")
+                    raise SystemExit(1)
+                raise
+            PORT = _INSTANCE_LEASE.metadata["port"]
+        else:
+            try:
+                s.bind((HOST, PORT))
+            except socket.error as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    sys.stderr.write("ERROR: Port %s is already in use. Leave the existing session running; load the automatic bootstrap or use RBSetPort(port).\n" % PORT)
+                    raise SystemExit(1)
+                raise
+            s.listen(_LISTEN_BACKLOG)
         # Banner -- SKILL side parses this from stderr to populate
         # RBLastPid / RBLastBind / RBLastHost / RBLastIP for the monitor
         # display.  Format is frozen:
@@ -1766,26 +2349,54 @@ def start_server():
             except Exception:
                 _ip = ""
         sys.stderr.write(
-            "[RB-banner] pid={pid} bind={host}:{port} host={hn} ip={ip} build={build} protocols={protocols} epoch={epoch}\n".format(
+            "[RB-banner] pid={pid} bind={host}:{port} host={hn} ip={ip} auth={auth} build={build} protocols={protocols} epoch={epoch}\n".format(
                 pid=os.getpid(), host=HOST, port=PORT, hn=_hn, ip=(_ip or "unknown"),
-                build=(DAEMON_BUILD_SHA256[:12] or "unknown"),
-                protocols=",".join(str(value) for value in PROTOCOL_VERSIONS),
-                epoch=DAEMON_EPOCH,
+                build=DAEMON_BUILD_SHA256[:12], protocols="2,3", epoch=DAEMON_EPOCH,
+                auth=("on" if BRIDGE_TOKEN else "off"),
             )
         )
         sys.stderr.flush()
+        start_pipe_monitor(stdin_fd)
+        if AUTH_TOKEN_FILE and not AUTH_TOKEN:
+            sys.stderr.write("ERROR: daemon auth token file is missing or empty.\n")
+            sys.exit(2)
+        heartbeat = threading.Thread(target=_heartbeat_loop, name="bridge-heartbeat")
+        heartbeat.daemon = True
+        heartbeat.start()
+        worker = threading.Thread(target=_request_worker, name="bridge-ciw-worker")
+        worker.daemon = True
+        worker.start()
+        _write_request_state()
+        slots = threading.BoundedSemaphore(_MAX_CONNECTIONS)
+        reject_slots = threading.BoundedSemaphore(_MAX_BUSY_REJECTORS)
+        s.settimeout(1.0)
         while not _RETIRE_EVENT.is_set():
-            try:
-                conn, addr = s.accept()
-            except socket.timeout:
+            accepted = _accept_next(s)
+            if accepted is None:
                 continue
+            if accepted is _ACCEPT_STOP:
+                break
+            conn, addr = accepted
             try:
-                if not _admit_external_connection(conn, addr):
-                    _safe_close_connection(conn)
-            except Exception:
-                traceback.print_exc()
+                conn.settimeout(_CONNECTION_TIMEOUT)
+            except OSError:
                 _safe_close_connection(conn)
-        raise SystemExit(70)
+                continue
+            if not slots.acquire(False):
+                _dispatch_overflow_connection(conn, reject_slots)
+                continue
+            worker = threading.Thread(
+                target=_connection_thread, args=(conn, addr, slots),
+                name="ramic-connection",
+            )
+            worker.daemon = True
+            try:
+                worker.start()
+            except Exception:
+                slots.release()
+                _safe_close_connection(conn)
 
 if __name__ == "__main__":
+    if _owner is not None:
+        _owner.start_monitor()
     start_server()

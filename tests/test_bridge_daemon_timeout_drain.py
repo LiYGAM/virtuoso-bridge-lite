@@ -91,6 +91,8 @@ class _Connection:
 
 def _load_functions(filename: str, names: set[str], namespace: dict[str, object]) -> dict[str, object]:
     namespace.setdefault("_monotonic", lambda: 0.0)
+    namespace.setdefault("PROJECT", False)
+    namespace.setdefault("_RECOVERY", SimpleNamespace(lane_state=lambda: {"state": "idle"}))
     # Queue/drain unit fixtures begin after successful authentication.
     namespace.setdefault("_authenticate_connection", lambda conn, request: (conn, request, False))
     namespace.setdefault("_AuthenticatedConnection", type("SignedConnection", (), {}))
@@ -177,10 +179,10 @@ def test_watchdog_is_generation_scoped(filename: str) -> None:
             (request_id, generation)
         )
     }
-    _load_functions(filename, {"watchdog_callback"}, namespace)
+    _load_functions(filename, {"_ledger_watchdog"}, namespace)
     event = _Event()
 
-    namespace["watchdog_callback"]("req-timeout", "generation-1", event)
+    namespace["_ledger_watchdog"]("req-timeout", "generation-1", event)
 
     assert event.was_set is True
     assert recorded == [("req-timeout", "generation-1")]

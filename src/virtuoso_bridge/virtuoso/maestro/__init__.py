@@ -1,5 +1,14 @@
 """Maestro (ADE Assembler) session management, config reading, and writing."""
 
+from virtuoso_bridge.virtuoso.maestro.engine import (
+    MaestroEngineConfig, MaestroEngineChangeResult, MaestroEngineError,
+    MaestroEngineOutcomeUnknown, get_engine, set_engine,
+)
+
+from virtuoso_bridge.virtuoso.maestro.guard import (
+    MaestroRunRefused,
+    check_logging_helpers,
+)
 from virtuoso_bridge.virtuoso.maestro.lifecycle import (
     open_session,
     close_session,
@@ -13,11 +22,20 @@ from virtuoso_bridge.virtuoso.maestro.history import (
     MaestroHistoryError,
     MaestroHistoryLockResult,
     MaestroHistoryOutcomeUnknown,
+    delete_history,
     get_history,
     list_histories,
     lock_history,
     set_history_lock,
     unlock_history,
+)
+from virtuoso_bridge.virtuoso.maestro.jobs import (
+    MaestroJob,
+    MaestroJobEndpoint,
+    MaestroJobManager,
+    MaestroJobStatus,
+    MaestroJobSubmissionError,
+    MaestroJobTransport,
 )
 from virtuoso_bridge.virtuoso.maestro.monte_carlo import (
     MC_RUN_MODE,
@@ -39,6 +57,8 @@ from virtuoso_bridge.virtuoso.maestro.reader import (
     filter_sdb_xml,
     filter_active_state_xml,
     read_results,
+    NoResults,
+    check_points,
     export_waveform,
     MaestroSessionState,
     MaestroStateProbeError,
@@ -75,9 +95,13 @@ from virtuoso_bridge.virtuoso.maestro.writer import (
     # simulation
     run_simulation,
     run_and_wait,
+    MaestroPointsFailed,
     # export
     create_netlist_for_corner,
     export_output_view,
+    copy_point_netlist,
+    check_netlist_options,
+    missing_netlist_options,
     write_script,
     # migration
     migrate_adel_to_maestro,
@@ -96,7 +120,12 @@ from virtuoso_bridge.virtuoso.maestro.waveform_viewer import (
 from virtuoso_bridge.virtuoso.maestro.ops import MaestroOps
 
 __all__ = [
+    "MaestroEngineConfig", "MaestroEngineChangeResult", "MaestroEngineError",
+    "MaestroEngineOutcomeUnknown", "get_engine", "set_engine",
     "MaestroOps",
+    # run guard
+    "MaestroRunRefused",
+    "check_logging_helpers",
     # session
     "open_session",
     "close_session",
@@ -110,10 +139,18 @@ __all__ = [
     "MaestroHistoryLockResult",
     "MaestroHistoryOutcomeUnknown",
     "list_histories",
+    "delete_history",
     "get_history",
     "set_history_lock",
     "lock_history",
     "unlock_history",
+    # persistent asynchronous jobs
+    "MaestroJob",
+    "MaestroJobEndpoint",
+    "MaestroJobManager",
+    "MaestroJobStatus",
+    "MaestroJobSubmissionError",
+    "MaestroJobTransport",
     # Monte Carlo
     "MC_RUN_MODE",
     "MaestroMonteCarloError",
@@ -139,6 +176,8 @@ __all__ = [
     "filter_active_state_xml",
     # read — runtime ops
     "read_results",
+    "NoResults",
+    "check_points",
     "export_waveform",
     # write - test
     "create_test",
@@ -169,9 +208,13 @@ __all__ = [
     # write - simulation
     "run_simulation",
     "run_and_wait",
+    "MaestroPointsFailed",
     # write - export
     "create_netlist_for_corner",
     "export_output_view",
+    "copy_point_netlist",
+    "check_netlist_options",
+    "missing_netlist_options",
     "write_script",
     # write - migration
     "migrate_adel_to_maestro",

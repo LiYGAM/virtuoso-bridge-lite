@@ -12,12 +12,14 @@ from pathlib import Path
 import pytest
 
 import virtuoso_bridge
+from virtuoso_bridge import cli
 from virtuoso_bridge.cli import main
 from virtuoso_bridge.transport.ssh import CommandResult
 from virtuoso_bridge.virtuoso.basic.bridge import VirtuosoClient
 from virtuoso_bridge.virtuoso.docs_search import (
     _remote_doc_index_command,
     _remote_doc_info_script,
+    _remote_doc_search_script,
     doc_root_info_local,
     doc_root_info_remote,
     parse_tgf_line,
@@ -136,6 +138,7 @@ def test_doc_search_cli_uses_bridge_when_no_doc_root(capsys, monkeypatch) -> Non
             limit: int = 10,
             rebuild_index: bool = False,
             cache_dir: str | Path | None = None,
+            progress=None,
         ):
             seen_calls.append((query, limit, rebuild_index))
             return {
@@ -154,7 +157,11 @@ def test_doc_search_cli_uses_bridge_when_no_doc_root(capsys, monkeypatch) -> Non
 
     seen_profiles: list[str | None] = []
     seen_calls: list[tuple[str, int, bool]] = []
-    monkeypatch.setattr(virtuoso_bridge, "VirtuosoClient", _FakeDocsClient)
+    # Documentation commands build their client without the daemon.
+    monkeypatch.setattr(
+        "virtuoso_bridge.cli._docs_client",
+        lambda: _FakeDocsClient.from_env(profile=cli._get_cli_profile()),
+    )
     monkeypatch.setattr("virtuoso_bridge.cli._load_cli_env", lambda: None)
     monkeypatch.setattr("virtuoso_bridge.profile.resolve_profile", lambda explicit=None: explicit)
 
@@ -368,12 +375,17 @@ def test_doc_search_cli_passes_rebuild_index(capsys, monkeypatch) -> None:
             limit: int = 10,
             rebuild_index: bool = False,
             cache_dir: str | Path | None = None,
+            progress=None,
         ):
             seen_calls.append((query, limit, rebuild_index))
             return {"doc_roots": ["/cad/ic/doc"], "results": []}
 
     seen_calls: list[tuple[str, int, bool]] = []
-    monkeypatch.setattr(virtuoso_bridge, "VirtuosoClient", _FakeDocsClient)
+    # Documentation commands build their client without the daemon.
+    monkeypatch.setattr(
+        "virtuoso_bridge.cli._docs_client",
+        lambda: _FakeDocsClient.from_env(profile=cli._get_cli_profile()),
+    )
     monkeypatch.setattr("virtuoso_bridge.cli._load_cli_env", lambda: None)
 
     rc = main(["doc-search", "net expression", "--rebuild-index", "--json"])
@@ -1035,6 +1047,7 @@ def test_client_doc_info_includes_ok_key_in_every_mode(tmp_path: Path, monkeypat
     monkeypatch.delenv("CDS_INST_DIR", raising=False)
     monkeypatch.delenv("CDSHOME", raising=False)
     monkeypatch.delenv("CDS_HOME", raising=False)
+    monkeypatch.setattr("virtuoso_bridge.virtuoso.skill_finder.SKILLFinder.discover", lambda *a, **k: None)
     fallback = VirtuosoClient.local().doc_info()
     assert fallback["ok"] is True
     assert fallback["doc_roots"] == []
@@ -1054,7 +1067,11 @@ def test_doc_info_cli_bridge_mode_json_schema_matches_local(tmp_path: Path, caps
         def doc_info(self):
             return {"ok": True, "doc_roots": local_infos}
 
-    monkeypatch.setattr(virtuoso_bridge, "VirtuosoClient", _FakeDocsClient)
+    # Documentation commands build their client without the daemon.
+    monkeypatch.setattr(
+        "virtuoso_bridge.cli._docs_client",
+        lambda: _FakeDocsClient.from_env(profile=cli._get_cli_profile()),
+    )
     monkeypatch.setattr("virtuoso_bridge.cli._load_cli_env", lambda: None)
     monkeypatch.setattr("virtuoso_bridge.profile.resolve_profile", lambda explicit=None: explicit)
 
@@ -1069,3 +1086,125 @@ def test_doc_info_cli_bridge_mode_json_schema_matches_local(tmp_path: Path, caps
     assert list(bridge_payload.keys()) == list(local_payload.keys()) == ["ok", "doc_roots"]
     assert bridge_payload["ok"] is local_payload["ok"] is True
     assert list(bridge_payload["doc_roots"][0].keys()) == list(local_payload["doc_roots"][0].keys())
+
+
+def test_first_index_build_reports_progress_and_cached_searches_do_not(tmp_path: Path) -> None:
+    # The first search of a real install took about a minute with no output.
+    doc_root = tmp_path / "doc"
+    doc_root.mkdir()
+    (doc_root / "guide.html").write_text(
+        "<html><title>Net Expression Guide</title><body>Use net expression labels.</body></html>",
+        encoding="utf-8",
+    )
+    cache_root = tmp_path / "cache"
+    messages: list[str] = []
+
+    first = search_docs("net expression", [doc_root], cache_root=cache_root, progress=messages.append)
+    assert first and len(messages) == 2
+    assert messages[0].startswith("Indexing Cadence documentation under ") and "first search" in messages[0]
+    assert messages[1].startswith("Indexed in ")
+
+    messages.clear()
+    assert search_docs("net expression", [doc_root], cache_root=cache_root, progress=messages.append)
+    assert messages == []
+
+
+def test_doc_search_cli_prints_progress_on_stderr_and_keeps_json_stdout(tmp_path, capsys) -> None:
+    from virtuoso_bridge import cli
+
+    doc_root = tmp_path / "doc"
+    doc_root.mkdir()
+    (doc_root / "guide.html").write_text(
+        "<html><title>Net Expression Guide</title><body>Use net expression labels.</body></html>",
+        encoding="utf-8",
+    )
+    rc = cli.main(["doc-search", "net expression", "--doc-root", str(doc_root),
+                   "--cache-dir", str(tmp_path / "cache"), "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert json.loads(captured.out)["results"]
+    assert "Indexing Cadence documentation under" in captured.err
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("bash") is None, reason="requires POSIX bash")
+def test_remote_doc_search_script_traverses_symlinked_doc_root(tmp_path: Path) -> None:
+    real_doc = tmp_path / "real_doc"
+    html_path = real_doc / "schematic" / "guide.html"
+    html_path.parent.mkdir(parents=True)
+    html_path.write_text(
+        "<html><title>Net Expression Guide</title><body>Create an inherited net expression.</body></html>",
+        encoding="utf-8",
+    )
+    doc_link = tmp_path / "doc_link"
+    try:
+        doc_link.symlink_to(real_doc)
+    except OSError as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+
+    cmd = _remote_doc_search_script([str(doc_link)], ["inherited", "net"], max_candidates=10)
+    assert 'find -H "$root"' in cmd
+    script = shlex.split(cmd)[2]
+    result = _run_remote_script(script, tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert f"{doc_link}\t{doc_link}/schematic/guide.html" in result.stdout.splitlines()
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("bash") is None, reason="requires POSIX bash")
+def test_remote_doc_index_command_parses_quoted_multiword_tgf_anchors(tmp_path: Path) -> None:
+    doc_root = tmp_path / "doc"
+    tgf_path = doc_root / "api_more_info" / "api_more_info.tgf"
+    tgf_path.parent.mkdir(parents=True)
+    tgf_path.write_text(
+        'chooseAnalyses $ade/choosing.html "Choosing Analyses -- ADE" HTML\n'
+        'simpleTopic $ade/dc.html dcAnchor HTML\n',
+        encoding="utf-8",
+    )
+
+    result = _run_remote_script(_remote_doc_index_command(str(doc_root)), tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    summary = json.loads(result.stdout.strip().splitlines()[-1])
+    records_path = Path(summary["path"])
+    try:
+        with gzip.open(records_path, "rt", encoding="utf-8") as fh:
+            records = [json.loads(line) for line in fh if line.strip()]
+    finally:
+        records_path.unlink(missing_ok=True)
+
+    topics = [r for r in records if r["kind"] == "topic"]
+    assert len(topics) == 2
+    assert topics[0]["anchor"] == "Choosing Analyses -- ADE"
+    assert topics[0]["title"] == "Choosing Analyses -- ADE"
+    assert topics[1]["anchor"] == "dcAnchor"
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("bash") is None, reason="requires POSIX bash")
+def test_remote_doc_info_script_emits_ascii_json_for_non_ascii_names(tmp_path: Path) -> None:
+    doc_root = _make_fake_doc_root(tmp_path, sdp="Base_IC06.18.000_lnx86.sdp")
+    (doc_root / "caf\u00e9").mkdir()
+    (doc_root / "skdfref" / "a_r\u00e9f.html").write_text("<html></html>\n", encoding="utf-8")
+
+    good_bin = tmp_path / "bin"
+    good_bin.mkdir()
+    good_python = good_bin / "python3"
+    good_python.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    good_python.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = f"{good_bin}{os.pathsep}{env.get('PATH', '')}"
+    env["PYTHONIOENCODING"] = "ascii"
+    env["LC_ALL"] = "C"
+
+    script = _remote_doc_info_script([doc_root.resolve().as_posix()])
+    assert "ensure_ascii=True" in script
+    result = _run_remote_script(script, tmp_path, env=env)
+
+    assert result.returncode == 0, result.stderr
+    line = result.stdout.strip().splitlines()[-1]
+    line.encode("ascii")
+    payload = json.loads(line)
+    assert "caf\u00e9" in payload[0]["doc_sets_sample"]
+    assert "a_r\u00e9f.html" in payload[0]["skdfref"]["sample"]

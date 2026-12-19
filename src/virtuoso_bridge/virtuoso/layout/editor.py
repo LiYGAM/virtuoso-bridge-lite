@@ -14,13 +14,21 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from virtuoso_bridge.virtuoso.editor import ensure_operation_response
+from virtuoso_bridge.virtuoso.editor import (
+    EDITOR_OPENED,
+    ensure_operation_response,
+    redraw_editor_windows,
+    remember_editor_cellview,
+    require_editor_cellview,
+    save_editor_cellview,
+    wrap_editor_batch,
+)
 from virtuoso_bridge.virtuoso.ops import (
     close_current_cellview,
     open_cell_view,
-    save_current_cellview,
 )
 from virtuoso_bridge.virtuoso.layout.ops import (
+    LAYOUT_EDIT_CV_MARKER,
     layout_bind_current_or_open_cell_view,
 )
 
@@ -39,8 +47,10 @@ class LayoutEditor:
         view: str = "layout",
         mode: str = "a",
         timeout: int = 60,
+        keep_open: bool = False,
     ) -> None:
         self.client = client
+        self.keep_open = keep_open
         self.lib = lib
         self.cell = cell
         self.view = view
@@ -53,12 +63,22 @@ class LayoutEditor:
         if self.mode == "w":
             # Creation must not silently reuse an open existing cellview.
             self.commands.append(open_cell_view(self.lib, self.cell, view=self.view, mode="w"))
+            self.commands.append(require_editor_cellview(self.lib, self.cell, self.view))
+            self.commands.append(remember_editor_cellview(opened=True))
         else:
+            # A layout the current window already shows is reused, not opened,
+            # and must then not be closed on exit.
             self.commands.append(
                 layout_bind_current_or_open_cell_view(
                     self.lib, self.cell, view=self.view, mode=self.mode,
+                    opened_flag=EDITOR_OPENED,
                 )
             )
+            self.commands.append(require_editor_cellview(self.lib, self.cell, self.view))
+            self.commands.append(remember_editor_cellview(opened=False))
+        # Lets content operations such as layout_delete_shapes_on_layer() target
+        # this cellview instead of the current window; cleared on exit below.
+        self.commands.append(f"{LAYOUT_EDIT_CV_MARKER} = cv")
         return self
 
     def add(self, skill_cmd: str) -> None:
@@ -71,8 +91,15 @@ class LayoutEditor:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         if exc_type is None:
-            self.commands.append(save_current_cellview(target={"lib": self.lib, "cell": self.cell, "view": self.view}))
-            if self._close_requested:
-                self.commands.extend([close_current_cellview(), "t"])
-            response = self.client.execute_operations(self.commands, timeout=self.timeout)
+            self.commands.append(save_editor_cellview(target={"lib": self.lib, "cell": self.cell, "view": self.view}))
+            self.commands.append(redraw_editor_windows())
+            script = wrap_editor_batch(
+                self.commands,
+                keep_open=self.keep_open and not self._close_requested,
+                extra_init=(f"{LAYOUT_EDIT_CV_MARKER} = nil",),
+                extra_cleanup=(f"{LAYOUT_EDIT_CV_MARKER} = nil",),
+            )
+            response = self.client.execute_operations(
+                [script], timeout=self.timeout, wrap_in_progn=False,
+            )
             ensure_operation_response(response, context="layout edit")

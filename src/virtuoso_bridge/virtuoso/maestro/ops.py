@@ -12,6 +12,8 @@ from __future__ import annotations
 from functools import wraps
 from typing import Any, Callable, TYPE_CHECKING
 
+from virtuoso_bridge.virtuoso.maestro.engine import get_engine, set_engine
+
 from virtuoso_bridge.virtuoso.maestro.lifecycle import (
     _purge_maestro_cellviews,
     close_gui_session,
@@ -22,6 +24,7 @@ from virtuoso_bridge.virtuoso.maestro.lifecycle import (
 )
 from virtuoso_bridge.virtuoso.maestro.history import (
     get_history,
+    delete_history,
     list_histories,
     lock_history,
     set_history_lock,
@@ -37,6 +40,7 @@ from virtuoso_bridge.virtuoso.maestro.reader import (
     export_waveform,
     get_session_state,
     list_session_states,
+    check_points,
     read_results,
     snapshot,
 )
@@ -46,6 +50,8 @@ from virtuoso_bridge.virtuoso.maestro.waveform_viewer import (
 )
 from virtuoso_bridge.virtuoso.maestro.writer import (
     add_output,
+    check_netlist_options,
+    copy_point_netlist,
     create_netlist_for_corner,
     create_test,
     delete_var,
@@ -114,6 +120,7 @@ class MaestroOps:
     # Simulation history retention
     list_histories = _client_method(list_histories)
     get_history = _client_method(get_history)
+    delete_history = _client_method(delete_history)
     set_history_lock = _client_method(set_history_lock)
     lock_history = _client_method(lock_history)
     unlock_history = _client_method(unlock_history)
@@ -129,6 +136,7 @@ class MaestroOps:
     get_session_state = _client_method(get_session_state)
     list_session_states = _client_method(list_session_states)
     read_results = _client_method(read_results)
+    check_points = _client_method(check_points)
     export_waveform = _client_method(export_waveform)
     open_waveform_viewer = _client_method(open_waveform_viewer)
     close_waveform_viewer = _client_method(close_waveform_viewer)
@@ -151,6 +159,8 @@ class MaestroOps:
     load_corners = _client_method(load_corners)
 
     # Run configuration and execution
+    get_engine = _client_method(get_engine)
+    set_engine = _client_method(set_engine)
     set_current_run_mode = _client_method(set_current_run_mode)
     set_job_control_mode = _client_method(set_job_control_mode)
     set_job_policy = _client_method(set_job_policy)
@@ -160,6 +170,8 @@ class MaestroOps:
     # Export, migration, and persistence
     create_netlist_for_corner = _client_method(create_netlist_for_corner)
     export_output_view = _client_method(export_output_view)
+    check_netlist_options = _client_method(check_netlist_options)
+    copy_point_netlist = _client_method(copy_point_netlist)
     write_script = _client_method(write_script)
     migrate_adel_to_maestro = _client_method(migrate_adel_to_maestro)
     migrate_adexl_to_maestro = _client_method(migrate_adexl_to_maestro)

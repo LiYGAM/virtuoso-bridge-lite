@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import errno
 import json
 import logging
@@ -9,13 +11,14 @@ import math
 import secrets
 import os
 import re
+import shlex
 import socket
 import hashlib
 import struct
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from virtuoso_bridge import daemon_auth
 from virtuoso_bridge.env import load_vb_env
@@ -30,10 +33,12 @@ from virtuoso_bridge.models import (
 )
 from virtuoso_bridge.virtuoso.ops import (
     close_current_cellview as op_close_current_cellview,
+    close_windows as op_close_windows,
     default_view_type_for,
     escape_skill_string,
     open_cell_view as op_open_cell_view,
     open_window as op_open_window,
+    request_exit as op_request_exit,
     save_current_cellview as op_save_current_cellview,
 )
 from virtuoso_bridge.virtuoso.layout import LayoutOps
@@ -48,6 +53,16 @@ _NAK = "\x15"
 _RECV_BUF_SIZE = 1024 * 1024
 _MAX_CLIENT_RESPONSE_BYTES = 32 * 1024 * 1024
 _TUNNEL_CONNECT_RETRY_DELAY = 0.2
+# The daemon refuses these before transmitting anything, so resending is
+# safe: another request holds the single IPC lane, or too many clients are
+# connected. A poisoned/resyncing lane means the CIW is stuck and is not
+# retried; waiting would only use up the caller's timeout.
+_RETRYABLE_BUSY_ERRORS = (
+    "BusyError: IPC lane is busy",
+    "BusyError: daemon connection limit reached",
+)
+_BUSY_RETRY_FIRST_DELAY = 0.1
+_BUSY_RETRY_MAX_DELAY = 1.0
 _TUNNEL_CONNECT_GRACE_SECONDS = 3.0
 _DAEMON_TIMEOUT_RETURN_GRACE_SECONDS = 0.5
 _V3_MAGIC = b"VBR3\x00"
@@ -134,18 +149,27 @@ def _parse_v3_frame(raw: bytes, expected_request_id: str) -> tuple[dict[str, Any
     if len(digest) != 64 or hashlib.sha256(payload).hexdigest() != digest:
         raise _V3FrameError("VBR3 payload digest mismatch")
     return header, payload
+# Documentation fallback: a running Virtuoso is asked for its install root
+# only when SSH discovery finds nothing, and never waits long for it.
+_INSTALL_ROOT_QUERY_TIMEOUT = 5.0
+_UNSET: Any = object()
 
 
-def _default_remote_port(username: str | None = None) -> int:
-    """Return a stable per-user default port in the range 65000-65499.
+class _DaemonBusyError(RuntimeError):
+    """Internal signal for a verified retryable BusyError during handshake."""
 
-    SHA-1 based: the previous ``sum(ord(c)) % 500`` assigned identical ports
-    to any anagram pair (and collided often on shared EDA hosts), which made
-    cross-user daemon squatting trivial.  Deployment-time occupancy probing
-    (SSHClient.ensure_remote_setup) additionally shifts away ports already
-    held by another user.
+
+def _default_remote_port(
+    username: str | None = None, *, environ: Mapping[str, str] | None = None,
+) -> int:
+    """Stable legacy/local-forward default; automatic daemons use bind(0).
+
+    SHA-1 provides a deterministic username mapping across Python processes,
+    unlike hash(). The small range reduces accidental account collisions;
+    it is neither a reservation nor an authentication boundary.
     """
-    user = username or os.getenv("VB_REMOTE_USER", "").strip()
+    values = os.environ if environ is None else environ
+    user = username or values.get("VB_REMOTE_USER", "").strip()
     if not user:
         return 65432
     digest = hashlib.sha1(user.encode("utf-8")).hexdigest()
@@ -154,6 +178,21 @@ def _default_remote_port(username: str | None = None) -> int:
 
 def _path_to_posix(path: str | Path) -> str:
     return Path(path).as_posix()
+
+
+def _same_verified_daemon(verified: Any, caps: dict[str, Any]) -> bool:
+    """Whether signed capabilities name the daemon instance verified before.
+
+    ``daemon_instance`` is random per daemon start, so a restarted or
+    different daemon never matches and is checked again.
+    """
+    return (
+        isinstance(verified, dict)
+        and bool(caps.get("daemon_instance"))
+        and verified.get("daemon_instance") == caps.get("daemon_instance")
+        and verified.get("virtuoso_pid") == caps.get("virtuoso_pid")
+        and bool(verified.get("daemon_user"))
+    )
 
 
 def _escape_skill_string(s: str) -> str:
@@ -169,9 +208,93 @@ def _escape_for_skill_evalstring_source(s: str) -> str:
     )
 
 
+def _load_il_skill(path: str) -> str:
+    """SKILL that load()s *path* and reports the error raised inside it.
+
+    An error inside a loaded file reaches the caller only as load's own
+    "error while loading file ... at line N"; the real message goes to the
+    CIW. On failure, the ``*Error*`` lines CDS.log gained during the load are
+    appended to the error.
+    """
+    file = _escape_for_skill_evalstring_source(path)
+    return (
+        "let((vbLog vbStart vbRun vbErr vbPort vbLine vbLines) "
+        "when(isCallable('hiGetLogFileName) && isCallable('hiFlushLogFile) "
+        "hiFlushLogFile() vbLog = hiGetLogFileName() "
+        "when(vbLog && isFile(vbLog) vbStart = fileLength(vbLog))) "
+        f'vbRun = errset(load("{file}") t) '
+        "unless(vbRun "
+        "vbErr = errset.errset "
+        "when(vbStart hiFlushLogFile() vbPort = infile(vbLog) "
+        "when(vbPort fileSeek(vbPort vbStart 0) "
+        'while(gets(vbLine vbPort) when(rexMatchp("[*]Error[*]" vbLine) '
+        'vbLines = cons(car(parseString(vbLine "\\n")) vbLines))) '
+        "close(vbPort))) "
+        'error("%s%s" if(and(nth(4 vbErr) stringp(car(nth(4 vbErr)))) '
+        'car(nth(4 vbErr)) sprintf(nil "%L" vbErr)) '
+        'if(vbLines strcat(" | " buildString(reverse(vbLines) " | ")) ""))) '
+        "car(vbRun))"
+    )
+
+
 # ---------------------------------------------------------------------------
 # VirtuosoClient — pure SKILL execution client
 # ---------------------------------------------------------------------------
+
+
+def _skill_error_text(payload: str) -> str:
+    """Cadence's error message from the daemon's ``errset.errset`` reply.
+
+    The CIW handler reports a failed request as ``errset.errset`` printed
+    with ``%L``, e.g. ``("car" 0 t nil ("*Error* car: argument #1 should be
+    a list ..." 1))``. Its fifth element holds the message and the offending
+    arguments; the result reads like the CIW: ``car: argument #1 should be a
+    list ... - 1``. Other replies are returned unchanged.
+    """
+    from virtuoso_bridge.virtuoso.skill_output import is_single_complete_skill_list, parse_sexpr
+
+    if not is_single_complete_skill_list(payload):
+        return payload
+    try:
+        parsed = parse_sexpr(payload)
+    except ValueError:
+        return payload
+    if not isinstance(parsed, list) or len(parsed) != 5:
+        return payload
+    detail = parsed[4]
+    if not isinstance(detail, list) or not detail or not isinstance(detail[0], str):
+        return payload
+    message = detail[0]
+    if message.startswith("*Error* "):
+        message = message[len("*Error* "):]
+    arguments = " ".join(_skill_value_text(value) for value in detail[1:])
+    return f"{message} - {arguments}" if arguments else message
+
+
+def _install_root_from_skill_output(output: str | None) -> str | None:
+    """The absolute path printed for ``cdsGetInstPath()``, or None."""
+    from virtuoso_bridge.virtuoso.skill_output import parse_skill_str_list
+
+    try:
+        values = parse_skill_str_list(output or "")
+    except ValueError:
+        return None
+    if len(values) != 1:
+        return None
+    path = values[0].strip().rstrip("/")
+    if not path.startswith("/") or any(ch in path for ch in "\r\n\0"):
+        return None
+    return path
+
+
+def _skill_value_text(value: Any) -> str:
+    if value is None:
+        return "nil"
+    if value is True:
+        return "t"
+    if isinstance(value, list):
+        return "(" + " ".join(_skill_value_text(item) for item in value) + ")"
+    return str(value)
 
 class VirtuosoClient(VirtuosoInterface):
     """Virtuoso SKILL bridge using the RAMIC daemon over TCP.
@@ -204,6 +327,7 @@ class VirtuosoClient(VirtuosoInterface):
         self._pending_nonce: str | None = None
         self._daemon_caps: dict[str, Any] | None = None
         self._expected_ciw_pid: int | None = None
+        self._handshake_busy_retries = 0
         self._remote_virtuoso_pid: int | None = None
         from virtuoso_bridge.virtuoso.dialogs import DialogOps
         self.dialogs = DialogOps(self)
@@ -219,6 +343,14 @@ class VirtuosoClient(VirtuosoInterface):
         from virtuoso_bridge.virtuoso.maestro.ops import MaestroOps
 
         self.maestro = MaestroOps(self)
+        from virtuoso_bridge.virtuoso.requests import RequestOps
+
+        self.requests = RequestOps(self)
+        self._il_upload_cache: dict[str, tuple[str, str]] = {}
+        # Documentation discovery fallback (see _fallback_install_root): a
+        # callable returning the Cadence install root of a running Virtuoso.
+        self._install_root_probe: Callable[[], str | None] | None = None
+        self._fallback_install_root_value: Any = _UNSET
         # For connect retry when jump host adds latency
         self._has_jump_host = (
             bool(os.getenv("VB_JUMP_HOST", "").strip())
@@ -257,6 +389,10 @@ class VirtuosoClient(VirtuosoInterface):
                 SSHClient.require_project_state(profile, state)
             port = state["port"]
             ssh = SSHClient.from_env(keep_remote_files=True, profile=profile)
+            # Resolve discovery before choosing a credential mode. Historical
+            # state contains only metadata and must not force registered auth.
+            unresolved = getattr(ssh, "_discover_instances", False) and not getattr(ssh, "instance_record", None)
+            token = None if unresolved else _acquire_daemon_token(ssh)
             client = cls(
                 host="127.0.0.1",
                 port=port,
@@ -264,7 +400,7 @@ class VirtuosoClient(VirtuosoInterface):
                 tunnel=ssh,
                 log_to_ciw=log_to_ciw,
                 auth_token=getattr(ssh, "auth_token", ""),
-                daemon_token=_acquire_daemon_token(ssh),
+                daemon_token=token,
                 profile=profile,
             )
             if expected_pid is not None:
@@ -272,7 +408,7 @@ class VirtuosoClient(VirtuosoInterface):
                     raise ValueError("Expected CIW PID must be positive")
                 client._expected_ciw_pid = expected_pid
                 client._ensure_daemon_capabilities(time.monotonic() + min(timeout, 5))
-            client._reject_cross_user_daemon_if_reachable(profile=profile, timeout=min(timeout, 5))
+            client._reject_cross_user_daemon_if_reachable(profile=profile, timeout=timeout)
             return client
 
         if expected_pid is not None:
@@ -335,7 +471,7 @@ class VirtuosoClient(VirtuosoInterface):
             profile=getattr(tunnel, "_profile", None),
         )
         if client.ssh_runner is not None and callable(getattr(client.ssh_runner, "run_command", None)):
-            client._reject_cross_user_daemon_if_reachable(profile=getattr(tunnel, "_profile", None), timeout=min(timeout, 5))
+            client._reject_cross_user_daemon_if_reachable(profile=getattr(tunnel, "_profile", None), timeout=timeout)
         return client
 
     # -- context manager ----------------------------------------------------
@@ -458,6 +594,8 @@ class VirtuosoClient(VirtuosoInterface):
                 self._tunnel.connect(timeout=timeout)
             else:
                 self._tunnel.warm(timeout=timeout)
+            if self._daemon_token is None and hasattr(self._tunnel, "daemon_token"):
+                self._daemon_token = self._tunnel.daemon_token
             self._port = self._tunnel.port
             return VirtuosoResult(
                 status=ExecutionStatus.SUCCESS,
@@ -484,14 +622,111 @@ class VirtuosoClient(VirtuosoInterface):
         """
         from virtuoso_bridge.daemon_guard import OVERRIDE_ENV, check_daemon_user
 
+        remote_cache_path = getattr(self._tunnel, "remote_cache_path", None)
+        cache = remote_cache_path() if callable(remote_cache_path) else None
+        caps = self._signed_handshake(timeout)
+        if cache is not None and caps is not None and _same_verified_daemon(
+            daemon_auth.read_remote_cache(cache).get("verified"), caps,
+        ):
+            # This exact daemon instance, signed with our token, was verified
+            # before: skip the SSH owner lookup.
+            return
+
         check = check_daemon_user(self, profile=profile, timeout=timeout)
+        if (
+            check.ok and not check.skipped and cache is not None and caps is not None
+            and check.daemon_user and check.daemon_user == check.expected_user
+        ):
+            daemon_auth.update_remote_cache(cache, verified={
+                "daemon_instance": caps.get("daemon_instance"),
+                "virtuoso_pid": caps.get("virtuoso_pid"),
+                "daemon_user": check.daemon_user,
+            })
+        if not check.ok and check.busy:
+            raise RuntimeError(
+                f"Virtuoso daemon is busy: {check.error}. Retry once the CIW is "
+                "idle or its dialog is closed; `virtuoso-bridge status` shows the lane."
+            )
         if not check.ok:
+            if not check.expected_user or not check.daemon_user:
+                raise RuntimeError(
+                    f"Virtuoso daemon identity check failed: {check.error}. "
+                    "Identity is unconfirmed, not a confirmed user mismatch. "
+                    "Check plain SSH latency/authentication (including server reverse DNS) "
+                    "and the CIW state; increase the client timeout or eval/load --timeout "
+                    "for a slow healthy connection. Keep identity checks enabled."
+                )
             raise RuntimeError(
                 f"Virtuoso daemon identity check failed: {check.error}. "
                 f"If the daemon is genuinely busy, retry once the CIW is idle; "
                 f"set {OVERRIDE_ENV}=1 only if this cross-user connection is "
                 f"intentional."
             )
+
+    def _signed_handshake(self, timeout: float) -> dict[str, Any] | None:
+        """The daemon's signed capabilities, or None.
+
+        A token from the local cache that the daemon rejects, or that could
+        not be checked because the daemon did not answer, is replaced by one
+        fetched over SSH.
+        """
+        from_cache = getattr(self._tunnel, "daemon_token_from_cache", False)
+        try:
+            caps = self._ensure_daemon_capabilities(time.monotonic() + timeout)
+        except daemon_auth.DaemonAuthError:
+            if not from_cache:
+                return None
+            self.daemon_token = self._tunnel.refresh_daemon_token()
+            try:
+                caps = self._ensure_daemon_capabilities(time.monotonic() + timeout)
+            except (daemon_auth.DaemonAuthError, _DaemonBusyError, OSError):
+                return None
+        except _DaemonBusyError:
+            return None
+        except OSError:
+            if from_cache:
+                self.daemon_token = self._tunnel.refresh_daemon_token()
+            return None
+        return caps if caps.get("auth") == "on" else None
+
+    def handshake_virtuoso_pid(self, timeout: float = 5) -> int | None:
+        """Virtuoso PID from the daemon's signed capability handshake.
+
+        The handshake is answered by the daemon itself, not through the CIW,
+        so it works while a request runs or a dialog blocks the CIW. Returns
+        None when the handshake is not signed (auth off) or carries no PID.
+        Authentication failures propagate.
+        """
+        caps = self._ensure_daemon_capabilities(time.monotonic() + timeout)
+        pid = caps.get("virtuoso_pid")
+        if caps.get("auth") != "on" or not isinstance(pid, int):
+            return None
+        return pid
+
+    @property
+    def remote_virtuoso_pid(self) -> int | None:
+        """PID of the remote Virtuoso instance, once :meth:`get_virtuoso_pid`
+        has run (None before that)."""
+        return self._remote_virtuoso_pid
+
+    def get_virtuoso_pid(self, timeout: int | None = None) -> int | None:
+        """PID of the Virtuoso process executing this client's SKILL.
+
+        Asked via ``ipcGetPid()`` through the token-authenticated channel, so
+        once authentication has succeeded the answer belongs to the daemon
+        that proved it holds your bridge token — a squatted port cannot
+        produce one.  The value is cached for the client's lifetime and is
+        what ``daemon_guard`` cross-checks over SSH (``ps -o user=``).
+        """
+        if self._remote_virtuoso_pid is not None:
+            return self._remote_virtuoso_pid
+        result = self.execute_skill("ipcGetPid()", timeout=timeout if timeout is not None else 10)
+        if result.status != ExecutionStatus.SUCCESS:
+            return None
+        raw = (result.output or "").strip().strip('"')
+        if raw.isdigit():
+            self._remote_virtuoso_pid = int(raw)
+        return self._remote_virtuoso_pid
 
     # -- SKILL execution ----------------------------------------------------
 
@@ -510,9 +745,26 @@ class VirtuosoClient(VirtuosoInterface):
         Enable protection with ``client.dialogs.enable_guard()``. A preexisting
         or unidentifiable dialog prevents transmission. Human actions can race
         the preflight; failed in-flight operations are never replayed by the
-        guard. The daemon watchdog is unchanged.
+        guard. ``enable_guard(protect_inflight=True)`` uses recoverable requests
+        with no daemon SIGINT timer; preflight-only/legacy mode is unchanged.
+
+        A request that calls ``maeRunSimulation`` is first checked by the
+        Maestro run guard (``VB_MAESTRO_GUARD``); a refused request is not
+        sent and returns an error with ``metadata["maestro_run_guard"]``.
         """
+        if "maeRunSimulation" in skill_code:
+            from virtuoso_bridge.virtuoso.maestro.guard import maestro_run_refusal
+            started = time.monotonic()
+            reason = maestro_run_refusal(self, skill_code)
+            if reason:
+                return VirtuosoResult(
+                    status=ExecutionStatus.ERROR, errors=[reason],
+                    metadata={"maestro_run_guard": True, "request_sent": False,
+                              "outcome": "not_started"},
+                    execution_time=time.monotonic() - started)
         if not self.dialogs.enabled:
+            if operation_class == OperationClass.UNKNOWN and request_id is None and not exclusive:
+                return self._execute_skill_unguarded(skill_code, timeout, retry_connect=retry_connect)
             return self._execute_skill_unguarded(skill_code, timeout, retry_connect=retry_connect, operation_class=operation_class, request_id=request_id, exclusive=exclusive)
         started = time.monotonic()
         budget = timeout if timeout is not None else self._timeout
@@ -531,6 +783,11 @@ class VirtuosoClient(VirtuosoInterface):
                                   errors=["Dialog preflight exhausted the request budget"],
                                   metadata={"request_sent": False, "outcome": "not_started"},
                                   execution_time=time.monotonic() - started)
+        if (self.dialogs.protect_inflight and not daemon_auth.project_profile(self._profile)
+                and request_id is None and not exclusive and operation_class == OperationClass.UNKNOWN):
+            result = self.requests._execute(skill_code, started + budget)
+            result.execution_time = time.monotonic() - started
+            return result
         # The legacy connect retry includes ECONNRESET after transmission.
         # Shared mode must not replay a possibly accepted write request.
         result = self._execute_skill_unguarded(skill_code, remaining, retry_connect=False, operation_class=operation_class, request_id=request_id, exclusive=exclusive)
@@ -581,11 +838,14 @@ class VirtuosoClient(VirtuosoInterface):
         logger.debug("execute_skill %s:%d timeout=%g skill=%s",
                       self._host, self._port, effective_timeout, skill_code[:120])
 
+        busy_retries = 0
+        busy_delay = _BUSY_RETRY_FIRST_DELAY
         try:
             while True:
                 if time.monotonic() >= deadline:
                     raise socket.timeout
                 try:
+                    self._handshake_busy_retries = 0
                     raw_response = self._execute_skill_once(
                         skill_code,
                         effective_timeout,
@@ -595,6 +855,8 @@ class VirtuosoClient(VirtuosoInterface):
                         protocol_version=protocol_version,
                         exclusive=exclusive,
                     )
+                    busy_retries += self._handshake_busy_retries
+                    self._handshake_busy_retries = 0
                     if (
                         protocol_version == 3
                         and retry_connect and not used_v2_fallback
@@ -615,6 +877,19 @@ class VirtuosoClient(VirtuosoInterface):
                         request_id=request_id,
                         request_digest_sha256=request_digest,
                     )
+                    if (
+                        result.status == ExecutionStatus.ERROR
+                        and result.completion == CompletionStatus.NOT_DISPATCHED
+                        and result.errors
+                        and result.errors[0] in _RETRYABLE_BUSY_ERRORS
+                        and time.monotonic() + busy_delay < deadline
+                    ):
+                        busy_retries += 1
+                        time.sleep(busy_delay)
+                        busy_delay = min(busy_delay * 2, _BUSY_RETRY_MAX_DELAY)
+                        continue
+                    if busy_retries:
+                        result.metadata["busy_retries"] = busy_retries
                     logger.debug("execute_skill OK (%.3fs)", elapsed)
                     return result
                 except _SkillRequestTimeout:
@@ -720,12 +995,14 @@ class VirtuosoClient(VirtuosoInterface):
             elapsed = time.monotonic() - start_time
             logger.warning("Connection refused to %s:%d (no daemon?)",
                            self._host, self._port)
+            hint = "Ensure the RAMIC Bridge daemon is running in Virtuoso."
+            if self._host in ("127.0.0.1", "localhost", "::1"):
+                hint += (" For a remote Virtuoso, the local SSH tunnel may be down: "
+                         "check with `virtuoso-bridge status`, restore it with "
+                         "`virtuoso-bridge start`.")
             return VirtuosoResult(
                 status=ExecutionStatus.ERROR,
-                errors=[
-                    f"Connection refused to {self._host}:{self._port}. "
-                    "Ensure the RAMIC Bridge daemon is running in Virtuoso."
-                ],
+                errors=[f"Connection refused to {self._host}:{self._port}. {hint}"],
                 execution_time=elapsed,
                 metadata={"request_digest_sha256": request_digest},
                 operation_class=operation_class,
@@ -812,10 +1089,56 @@ class VirtuosoClient(VirtuosoInterface):
         return self.execute_skill(skill, timeout=effective_timeout)
 
     def open_window(self, lib: str, cell: str, *, view: str = "schematic",
-                    view_type: str | None = None, mode: str = "a", timeout: int | None = None) -> VirtuosoResult:
+                    view_type: str | None = None, mode: str = "a", timeout: int | None = None,
+                    show_hierarchy: bool = True) -> VirtuosoResult:
+        """Open (or raise) a window; a new layout window shows all levels.
+
+        ``show_hierarchy=False`` keeps Virtuoso's own stop level for a layout
+        window this call opens. A window already open is never changed.
+        """
         effective_timeout = timeout if timeout is not None else self._timeout
-        skill = op_open_window(lib, cell, view=view, view_type=view_type, mode=mode)
+        skill = op_open_window(lib, cell, view=view, view_type=view_type,
+                               mode=mode, show_hierarchy=show_hierarchy)
         return self.execute_skill(skill, timeout=effective_timeout)
+
+    def close_windows(self, lib: str | None = None, cell: str | None = None,
+                      view: str | None = None, *, unsaved: str = "refuse",
+                      timeout: int | None = None) -> VirtuosoResult:
+        """Close matching cellview windows without raising a Save Changes dialog.
+
+        ``unsaved="refuse"`` (default) closes nothing if a matching cellview
+        has unsaved changes and reports them; ``unsaved="save"`` saves them
+        first. ``unsaved="discard"`` purges the modified matching cellviews,
+        invalidating their database handles and clearing undo checkpoints for
+        earlier edits, including other cellviews.
+        The output is the number of windows closed.
+        """
+        effective_timeout = timeout if timeout is not None else self._timeout
+        skill = op_close_windows(lib, cell, view, unsaved=unsaved)
+        return self.execute_skill(skill, timeout=effective_timeout, retry_connect=False)
+
+    def request_exit(self, *, display_resources: str, unsaved: str = "refuse",
+                     display_path: str | Path | None = None,
+                     timeout: int | None = None) -> VirtuosoResult:
+        """Request exit of this Virtuoso, retaining ordinary exit hooks.
+
+        Display resources must explicitly be saved to ``display_path`` or
+        discarded. Cellviews default to refusing unsaved edits; ``save`` and
+        ``discard`` apply to all open cellviews, including non-window handles.
+        A successful reply has ``metadata.exit_state="requested"``: a hook
+        may still cancel or block exit. Do not retry an uncertain request.
+        """
+        skill = op_request_exit(
+            display_resources=display_resources, unsaved=unsaved,
+            display_path=os.fspath(display_path) if display_path is not None else None,
+        )
+        effective_timeout = timeout if timeout is not None else self._timeout
+        result = self.execute_skill(skill, timeout=effective_timeout, retry_connect=False)
+        result.metadata["exit_state"] = (
+            "requested" if result.status == ExecutionStatus.SUCCESS else
+            "not_started" if result.metadata.get("request_sent") is False else "unknown"
+        )
+        return result
 
     def save_current_cellview(self, timeout: int | None = None) -> VirtuosoResult:
         effective_timeout = timeout if timeout is not None else self._timeout
@@ -826,9 +1149,12 @@ class VirtuosoClient(VirtuosoInterface):
         return self.execute_skill(op_close_current_cellview(), timeout=effective_timeout)
 
     def get_current_design(self, timeout: int | None = None) -> tuple[str | None, str | None, str | None]:
+        from virtuoso_bridge.virtuoso.skill_output import parse_sexpr
+
         effective_timeout = timeout if timeout is not None else self._timeout
         skill = (
-            "ddGetObjReadPath(dbGetCellViewDdId(geGetEditCellView()))"
+            "let((cv) cv = geGetEditCellView() "
+            "if(cv list(cv~>libName cv~>cellName cv~>viewName) nil))"
         )
         result = self.execute_skill(skill, timeout=effective_timeout)
         if result.status != ExecutionStatus.SUCCESS:
@@ -836,10 +1162,16 @@ class VirtuosoClient(VirtuosoInterface):
         output = (result.output or "").strip()
         if not output or output.lower() == "nil":
             return None, None, None
-        parts = output.split("/")
-        if len(parts) < 4:
+        try:
+            parsed = parse_sexpr(output)
+        except ValueError:
             return None, None, None
-        return parts[-4], parts[-3], parts[-2]
+        if not isinstance(parsed, list) or len(parsed) != 3:
+            return None, None, None
+        lib = parsed[0] if isinstance(parsed[0], str) and parsed[0] else None
+        cell = parsed[1] if isinstance(parsed[1], str) and parsed[1] else None
+        view = parsed[2] if isinstance(parsed[2], str) and parsed[2] else None
+        return lib, cell, view
 
     # -- screenshot -------------------------------------------------------------
 
@@ -910,8 +1242,13 @@ let((result winName ciwNum)
         """
         from virtuoso_bridge.transport.remote_paths import (
             default_virtuoso_bridge_dir,
+            resolve_client_id,
+            resolve_remote_scratch_root,
             resolve_remote_username,
         )
+
+        if isinstance(target, bool):
+            raise ValueError("target must be a window name or integer window number, not bool")
 
         effective_timeout = timeout if timeout is not None else self._timeout
 
@@ -922,8 +1259,9 @@ let((result winName ciwNum)
             win_expr = "hiGetCurrentWindow()"
         elif isinstance(target, int):
             win_expr = (
-                f'let((found) foreach(w hiGetWindowList() '
-                f'when(w~>windowNum=={target} found=w)) found)'
+                f"let((ciw found) ciw=hiGetCIWindow() "
+                f"if(ciw && ciw~>windowNum=={target} found=ciw "
+                f"foreach(w hiGetWindowList() when(w~>windowNum=={target} found=w))) found)"
             )
         else:
             escaped_view = _escape_skill_string(str(target))
@@ -932,41 +1270,67 @@ let((result winName ciwNum)
                 f'when(w~>cellView && w~>cellView~>viewName=="{escaped_view}" found=w)) found)'
             )
 
-        # Remote path
+        # Remote path on the GUI host (where Virtuoso renders and writes the image)
+        runner = self.gui_runner
+        configured_user: str | None = None
+        for candidate in (
+            getattr(runner, "user", None) if runner is not None else None,
+            getattr(self._tunnel, "remote_user", None) if self._tunnel else None,
+            getattr(self._tunnel, "_remote_user", None) if self._tunnel else None,
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                configured_user = candidate.strip()
+                break
         username = resolve_remote_username(
-            configured_user=self._tunnel._remote_user if self._tunnel else None,
-            runner=self._tunnel._ssh_runner if self._tunnel else None,
+            configured_user=configured_user,
+            runner=runner,
         )
-        from virtuoso_bridge.transport.remote_paths import resolve_client_id
-
-        client_id = resolve_client_id(getattr(self._tunnel, '_profile', None)) if self._tunnel else None
-        screenshot_dir = default_virtuoso_bridge_dir(username, "screenshots", client_id)
-        if self._tunnel and self._tunnel._ssh_runner:
-            self._tunnel._ssh_runner.run_command(f"mkdir -p {screenshot_dir}")
+        scratch_root = resolve_remote_scratch_root(
+            runner, error_context="screenshot capture"
+        )
+        client_id = resolve_client_id(getattr(self._tunnel, "_profile", None)) if self._tunnel else None
+        screenshot_dir = default_virtuoso_bridge_dir(
+            username, "screenshots", client_id, root=scratch_root
+        )
+        if runner is not None:
+            runner.run_command(f"mkdir -p {shlex.quote(screenshot_dir)}")
+        else:
+            local_dir = Path(screenshot_dir).expanduser().resolve()
+            local_dir.mkdir(parents=True, exist_ok=True)
+            screenshot_dir = local_dir.as_posix()
 
         from datetime import datetime
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        label = str(target) if isinstance(target, int) else target
+        label = re.sub(r"[^A-Za-z0-9._-]+", "_", str(target))
+        label = re.sub(r"\.{2,}", "_", label).strip("._") or "window"
         remote_path = f"{screenshot_dir}/{label}_{stamp}.png"
         escaped_path = _escape_skill_string(remote_path)
 
         skill = (
             f'let((w) w={win_expr} '
             f'if(w '
-            f'hiWindowSaveImage(?target w ?path "{escaped_path}" ?format "png" ?toplevel t) '
+            f'if(hiWindowSaveImage(?target w ?path "{escaped_path}" ?format "png" ?toplevel t) '
+            f'"ok" "error: image save failed") '
             f'"error: window not found"))'
         )
         r = self.execute_skill(skill, timeout=effective_timeout)
         if r.status != ExecutionStatus.SUCCESS:
             return r
-        if (r.output or "").strip().strip('"') == "error: window not found":
+        save_output = (r.output or "").strip().strip('"')
+        if save_output == "error: window not found":
             return VirtuosoResult(
                 status=ExecutionStatus.ERROR,
                 errors=[f"Window not found: {target}"],
                 execution_time=r.execution_time,
             )
+        if save_output in ("error: image save failed", "nil", ""):
+            return VirtuosoResult(
+                status=ExecutionStatus.ERROR,
+                errors=[f"hiWindowSaveImage failed for target {target!r}: {remote_path}"],
+                execution_time=r.execution_time,
+            )
 
-        # Download
+        # Download from the GUI host where Virtuoso wrote the image
         filename = f"{label}_{stamp}.png"
         if output is None:
             from virtuoso_bridge.runtime_paths import artifact_dir
@@ -975,12 +1339,43 @@ let((result winName ciwNum)
             output = Path(output)
             if output.is_dir():
                 output = output / filename
+        if runner is not None:
+            tunnel_download_runner = (
+                getattr(self._tunnel, "deployment_runner", None)
+                if self._tunnel is not None and getattr(self._tunnel, "ssh_runner", None) is not None
+                else None
+            )
+            if tunnel_download_runner is not None and runner is tunnel_download_runner:
+                return self.download_file(remote_path, output, timeout=effective_timeout)
+            if hasattr(runner, "download"):
+                started = time.perf_counter()
+                output.parent.mkdir(parents=True, exist_ok=True)
+                dl = runner.download(
+                    remote_path,
+                    output,
+                    recursive=False,
+                    timeout=effective_timeout,
+                )
+                elapsed = time.perf_counter() - started
+                if dl.returncode != 0:
+                    return VirtuosoResult(
+                        status=ExecutionStatus.ERROR,
+                        errors=[dl.stderr.strip() or f"Failed to download {remote_path}"],
+                        execution_time=elapsed,
+                        metadata={"remote_path": remote_path, "local_path": str(output)},
+                    )
+                return VirtuosoResult(
+                    status=ExecutionStatus.SUCCESS,
+                    output=str(output),
+                    execution_time=elapsed,
+                    metadata={"remote_path": remote_path, "local_path": str(output)},
+                )
         return self.download_file(remote_path, output, timeout=effective_timeout)
 
     def ciw_print(self, message: str, timeout: int | None = None) -> VirtuosoResult:
         effective_timeout = timeout if timeout is not None else self._timeout
         escaped = _escape_skill_string(message)
-        return self.execute_skill(f'printf("{escaped}\\n")', timeout=effective_timeout)
+        return self.execute_skill(f'printf("%s\\n" "{escaped}")', timeout=effective_timeout)
 
     def ciw_log(self, skill_code: str, timeout: int | None = None) -> VirtuosoResult:
         effective_timeout = timeout if timeout is not None else self._timeout
@@ -1053,19 +1448,72 @@ let((result winName ciwNum)
         return rows[0] if rows else {}
 
     def run_shell_command(self, cmd: str, timeout: int | None = None) -> VirtuosoResult:
+        """Run a csh command in the Virtuoso process's environment.
+
+        ``output`` is the command's stdout and stderr; a non-zero exit status
+        is an ERROR result. The command is written verbatim to a temp script
+        that a csh subshell sources, so quoting reaches csh unchanged, and its
+        output goes through a private temp file because SKILL's ``csh()`` only
+        returns t/nil.
+        """
+        from virtuoso_bridge.virtuoso.skill_output import parse_sexpr
+
         effective_timeout = timeout if timeout is not None else self._timeout
-        escaped = _escape_skill_string(cmd)
-        result = self.execute_skill(f'csh("{escaped}")', timeout=effective_timeout)
+        escaped = _escape_for_skill_evalstring_source(cmd)
+        vb_dir = f"/tmp/vb_shell_{secrets.token_hex(12)}"
+        skill = (
+            "let((vbDir vbScript vbOut vbOk vbPort vbLine vbText) "
+            f'vbDir = "{vb_dir}" '
+            'if(csh(strcat("umask 077; mkdir -m 700 " vbDir)) then '
+            'vbScript = strcat(vbDir "/cmd") '
+            'vbOut = strcat(vbDir "/out") '
+            "vbPort = outfile(vbScript) "
+            "if(vbPort then "
+            f'fprintf(vbPort "%s\\n" "{escaped}") '
+            "close(vbPort) "
+            'vbOk = csh(strcat("umask 077; ( source " vbScript " ) >& " vbOut)) '
+            'vbText = "" '
+            "when(vbPort = infile(vbOut) "
+            "while(gets(vbLine vbPort) vbText = strcat(vbText vbLine)) "
+            "close(vbPort)) "
+            "else "
+            'vbOk = nil vbText = "failed to open private shell command script") '
+            "when(isFile(vbScript) deleteFile(vbScript)) "
+            "when(isFile(vbOut) deleteFile(vbOut)) "
+            "deleteDir(vbDir) "
+            "list(if(vbOk t nil) vbText) "
+            'else list(nil "failed to create private temp directory")))'
+        )
+        result = self.execute_skill(skill, timeout=effective_timeout)
         if result.status != ExecutionStatus.SUCCESS:
             return result
-        if (result.output or "").strip().lower() == "nil":
+        try:
+            parsed = parse_sexpr((result.output or "").strip())
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, list) or len(parsed) != 2:
             return VirtuosoResult(
                 status=ExecutionStatus.ERROR,
-                errors=[f"Shell command failed (csh returned nil): {cmd}"],
+                errors=[f"Shell command returned malformed output: {result.output!r}"],
                 metadata={"cmd": cmd},
                 execution_time=result.execution_time,
             )
-        return result
+        succeeded, text = parsed[0] is True, parsed[1] if isinstance(parsed[1], str) else ""
+        if not succeeded:
+            last = text.strip().splitlines()[-1] if text.strip() else ""
+            return VirtuosoResult(
+                status=ExecutionStatus.ERROR,
+                output=text,
+                errors=[f"Shell command failed: {cmd}" + (f" ({last})" if last else "")],
+                metadata={"cmd": cmd},
+                execution_time=result.execution_time,
+            )
+        return VirtuosoResult(
+            status=ExecutionStatus.SUCCESS,
+            output=text,
+            metadata={"cmd": cmd},
+            execution_time=result.execution_time,
+        )
 
     # -- X11 dialog recovery (bypasses SKILL channel) ----------------------
 
@@ -1074,7 +1522,7 @@ let((result winName ciwNum)
         user = (getattr(runner, "user", None) or os.getenv("VB_REMOTE_USER")
                 or os.getenv("USER") or os.getenv("USERNAME") or "local")
         profile = getattr(self._tunnel, "_profile", None) if self._tunnel else None
-        if daemon_auth.project_profile(self._profile) and profile != self._profile:
+        if daemon_auth.project_profile(getattr(self, "_profile", None)) and profile != self._profile:
             raise ValueError("Project input requires a matching tunnel")
         return runner, user, profile
 
@@ -1245,6 +1693,89 @@ let((result winName ciwNum)
             execution_time=time.perf_counter() - started,
         )
 
+    # -- Documentation discovery fallback ----------------------------------
+
+    def _query_install_root(self, timeout: float = _INSTALL_ROOT_QUERY_TIMEOUT) -> str | None:
+        """Cadence install root reported by the connected Virtuoso, or None.
+
+        Sends one read-only ``cdsGetInstPath()`` and never retries it. It is
+        not sent while the daemon's handshake reports a busy or stuck IPC
+        lane, so a documentation lookup does not queue behind a blocked CIW.
+        """
+        try:
+            caps = self._ensure_daemon_capabilities(time.monotonic() + timeout, refresh=True)
+        except (daemon_auth.DaemonAuthError, OSError):
+            return None
+        lane = caps.get("lane")
+        if isinstance(lane, dict) and lane.get("state") not in (None, "idle"):
+            return None
+        result = self.execute_skill("cdsGetInstPath()", timeout=timeout, retry_connect=False)
+        if result.status != ExecutionStatus.SUCCESS:
+            return None
+        return _install_root_from_skill_output(result.output)
+
+    def _fallback_install_root(self) -> str | None:
+        """Install root from a running Virtuoso when SSH discovery found nothing.
+
+        Uses the injected probe (the CLI's documentation client reuses an
+        already running tunnel), else this client's own daemon connection
+        when it already holds a daemon token. Nothing is started or deployed;
+        any failure means no fallback. The answer is kept for this client.
+        """
+        if self._fallback_install_root_value is not _UNSET:
+            return self._fallback_install_root_value
+        probe = self._install_root_probe
+        if probe is None and self._daemon_token:
+            probe = self._query_install_root
+        value: str | None = None
+        if probe is not None:
+            try:
+                value = probe()
+            except Exception as exc:  # noqa: BLE001 - a fallback must not fail the lookup
+                logger.debug("docs: running Virtuoso did not report its install root: %s", exc)
+                value = None
+        if value:
+            logger.info("docs: using install root %s reported by the running Virtuoso", value)
+        self._fallback_install_root_value = value or None
+        return self._fallback_install_root_value
+
+    def _discover_remote_finder_root(self, runner) -> Path | None:
+        """``doc/finder/SKILL`` on the documentation host, or None."""
+        from virtuoso_bridge.virtuoso.skill_finder import SKILLFinder
+
+        profile = getattr(self._tunnel, "_profile", None) if self._tunnel else None
+        finder_root = SKILLFinder().discover(remote_runner=runner, profile=profile)
+        if finder_root is not None:
+            return finder_root
+        install_root = self._fallback_install_root()
+        if install_root is None:
+            return None
+        try:
+            return SKILLFinder().discover_from_install_root(runner, install_root)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("docs: SKILL Finder lookup under %s failed: %s", install_root, exc)
+            return None
+
+    def _discover_remote_doc_roots(self, runner) -> list[str]:
+        """Cadence doc roots on the documentation host (empty when none)."""
+        from virtuoso_bridge.virtuoso.docs_search import (
+            discover_remote_doc_roots,
+            doc_roots_from_install_root,
+        )
+
+        profile = getattr(self._tunnel, "_profile", None) if self._tunnel else None
+        roots = discover_remote_doc_roots(runner, profile=profile)
+        if roots:
+            return roots
+        install_root = self._fallback_install_root()
+        if install_root is None:
+            return []
+        try:
+            return doc_roots_from_install_root(runner, install_root)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("docs: doc root check under %s failed: %s", install_root, exc)
+            return []
+
     # -- SKILL Finder -------------------------------------------------------
 
     def find_skill(
@@ -1256,13 +1787,17 @@ let((result winName ciwNum)
         include_desc: bool = False,
         source_dir: str | Path | None = None,
         cache_dir: str | Path | None = None,
+        missing_ok: bool = True,
     ) -> list[dict]:
         """Search SKILL API documentation by name.
 
         On first call (or when *source_dir* is not provided), discovers
         the SKILL Finder directory on the GUI/documentation host by walking
         up from
-        the ``virtuoso`` binary to ``doc/finder/SKILL``.  The directory is
+        the ``virtuoso`` binary to ``doc/finder/SKILL``.  When that finds
+        nothing and a bridge daemon is already reachable, the install root
+        the running Virtuoso reports (``cdsGetInstPath()``) is used instead.
+        The directory is
         cached locally in *cache_dir* (default:
         the user cache directory under ``skill_finder/<host>`` so subsequent
         calls are fast without additional network traffic.
@@ -1291,6 +1826,10 @@ let((result winName ciwNum)
         cache_dir : str | Path | None
             Local cache directory for downloaded .fnd files.  If None,
             defaults to the user cache directory under ``skill_finder/<host>``.
+        missing_ok : bool
+            When False, raise :class:`SKILLFinderNotFoundError` if no SKILL
+            Finder data can be located, instead of returning ``[]`` as for
+            a query without matches.
 
         Returns
         -------
@@ -1302,7 +1841,7 @@ let((result winName ciwNum)
         from virtuoso_bridge.runtime_paths import cache_dir as runtime_cache_dir
         from virtuoso_bridge.virtuoso.skill_finder import (
             SKILLFinder,
-            SearchMode,
+            SKILLFinderNotFoundError,
         )
 
         # Resolve cache directory
@@ -1320,14 +1859,17 @@ let((result winName ciwNum)
         elif runner is not None:
             from virtuoso_bridge.virtuoso.docs_search import to_remote_posix
 
-            profile = getattr(self._tunnel, "_profile", None) if self._tunnel else None
-            finder = SKILLFinder()
-            finder_root = finder.discover(remote_runner=runner, profile=profile)
+            finder_root = self._discover_remote_finder_root(runner)
             if finder_root is None:
                 logger.warning(
                     "find_skill: could not locate doc/finder/SKILL on %s",
                     self._skill_finder_cache_host(),
                 )
+                if not missing_ok:
+                    raise SKILLFinderNotFoundError(
+                        "no SKILL Finder data (doc/finder/SKILL) found on "
+                        f"{self._skill_finder_cache_host()}"
+                    )
                 return []
             # Remote paths must stay POSIX even on a Windows client, where
             # Path("/opt/cadence/...") would stringify with backslashes.
@@ -1364,18 +1906,24 @@ let((result winName ciwNum)
                 except Exception as exc:
                     logger.warning("find_skill: download error — %s", exc)
                     return []
+            from pathlib import PurePosixPath
+
+            remote_doc_root = PurePosixPath(remote_finder_root).parent.parent.as_posix()
             finder_root = cache_path
-            # Also store the doc root (parent of doc/finder/SKILL) for More Info use
-            doc_root = finder_root.parent.parent
+            # Also store the remote doc root (parent of finder/SKILL) for More Info use
             doc_root_marker = cache_path / ".doc_root"
-            if not doc_root_marker.exists() or doc_root_marker.read_text().strip() != str(doc_root):
-                doc_root_marker.write_text(str(doc_root))
+            if not doc_root_marker.exists() or doc_root_marker.read_text().strip() != remote_doc_root:
+                doc_root_marker.write_text(remote_doc_root)
         else:
             # Local mode
             finder = SKILLFinder()
             finder_root = finder.discover(remote_runner=None)
             if finder_root is None:
                 logger.warning("find_skill: could not locate SKILL Finder locally")
+                if not missing_ok:
+                    raise SKILLFinderNotFoundError(
+                        "no SKILL Finder data (doc/finder/SKILL) found on this machine"
+                    )
                 return []
             doc_root = finder_root.parent.parent
 
@@ -1398,6 +1946,7 @@ let((result winName ciwNum)
         *,
         source_dir: str | Path | None = None,
         cache_dir: str | Path | None = None,
+        missing_ok: bool = True,
     ) -> dict | None:
         """Get More Info documentation for a specific SKILL function.
 
@@ -1417,6 +1966,10 @@ let((result winName ciwNum)
         cache_dir : str | Path | None
             Local cache directory.  If None, defaults to
             the user cache directory under ``skill_finder/<host>``.
+        missing_ok : bool
+            When False, raise :class:`SKILLFinderNotFoundError` if the doc
+            root cannot be located, instead of returning None as for a
+            function without a More Info entry.
 
         Returns
         -------
@@ -1427,7 +1980,10 @@ let((result winName ciwNum)
         """
         from pathlib import Path as _Path
         from virtuoso_bridge.runtime_paths import cache_dir as runtime_cache_dir
-        from virtuoso_bridge.virtuoso.skill_finder import SKILLFinder
+        from virtuoso_bridge.virtuoso.skill_finder import (
+            SKILLFinder,
+            SKILLFinderNotFoundError,
+        )
         from virtuoso_bridge.virtuoso.skill_finder.more_info import (
             html_to_plain_text,
             parse_tgf_index,
@@ -1450,14 +2006,17 @@ let((result winName ciwNum)
             if runner is not None:
                 remote_doc_root = to_remote_posix(doc_root)
         elif runner is not None:
-            profile = getattr(self._tunnel, "_profile", None) if self._tunnel else None
-            finder = SKILLFinder()
-            finder_root = finder.discover(remote_runner=runner, profile=profile)
+            finder_root = self._discover_remote_finder_root(runner)
             if finder_root is None:
                 logger.warning(
                     "get_skill_more_info: could not locate doc/finder/SKILL on %s",
                     self._skill_finder_cache_host(),
                 )
+                if not missing_ok:
+                    raise SKILLFinderNotFoundError(
+                        "no SKILL Finder data (doc/finder/SKILL) found on "
+                        f"{self._skill_finder_cache_host()}"
+                    )
                 return None
             doc_root = finder_root.parent.parent
             # Remote paths must stay POSIX even on a Windows client.
@@ -1467,6 +2026,10 @@ let((result winName ciwNum)
             finder_root = finder.discover(remote_runner=None)
             if finder_root is None:
                 logger.warning("get_skill_more_info: could not locate SKILL Finder locally")
+                if not missing_ok:
+                    raise SKILLFinderNotFoundError(
+                        "no SKILL Finder data (doc/finder/SKILL) found on this machine"
+                    )
                 return None
             doc_root = finder_root.parent.parent
 
@@ -1481,13 +2044,17 @@ let((result winName ciwNum)
             tgf_remote_path = f"{remote_doc_root}/api_more_info/api_more_info.tgf"
             tgf_local_path = mi_cache / "api_more_info.tgf"
 
-            needs_download = (
-                not tgf_local_path.exists()
-                or tgf_marker.exists()
-                and tgf_marker.read_text().strip() != tgf_remote_path
-            )
+            cached_source = tgf_marker.read_text().strip() if tgf_marker.exists() else None
+            source_changed = cached_source != tgf_remote_path
+            needs_download = not tgf_local_path.exists() or source_changed
 
             if needs_download:
+                if source_changed:
+                    import shutil
+                    # Invalidate stale cached HTML/index from a previous Cadence
+                    # release or an untagged cache before writing the new .tgf.
+                    shutil.rmtree(mi_cache)
+                    mi_cache.mkdir(parents=True, exist_ok=True)
                 logger.info(
                     "get_skill_more_info: downloading .tgf index from %s", tgf_remote_path
                 )
@@ -1637,6 +2204,7 @@ let((result winName ciwNum)
         doc_roots: list[str | Path] | None = None,
         cache_dir: str | Path | None = None,
         rebuild_index: bool = False,
+        progress: Callable[[str], None] | None = None,
     ) -> dict[str, object]:
         """Search installed Cadence documentation.
 
@@ -1649,7 +2217,6 @@ let((result winName ciwNum)
         from virtuoso_bridge.runtime_paths import cache_dir as runtime_cache_dir
         from virtuoso_bridge.virtuoso.docs_search import (
             cache_remote_doc_matches,
-            discover_remote_doc_roots,
             find_remote_doc_matches,
             remap_results_to_remote,
             resolve_doc_roots,
@@ -1672,12 +2239,12 @@ let((result winName ciwNum)
                     cache_root=cache_root / self._skill_finder_cache_host(),
                     limit=safe_limit,
                     rebuild=rebuild_index,
+                    progress=progress,
                 ),
             }
 
         if runner is not None:
-            profile = getattr(self._tunnel, "_profile", None) if self._tunnel else None
-            remote_roots = discover_remote_doc_roots(runner, profile=profile)
+            remote_roots = self._discover_remote_doc_roots(runner)
             if not remote_roots:
                 return {"doc_roots": [], "results": []}
 
@@ -1696,6 +2263,7 @@ let((result winName ciwNum)
                         cache_root=cache_root / self._skill_finder_cache_host(),
                         limit=safe_limit,
                         rebuild=rebuild_index,
+                    progress=progress,
                     ),
                 }
             except Exception as exc:
@@ -1726,7 +2294,56 @@ let((result winName ciwNum)
                 cache_root=cache_root / self._skill_finder_cache_host(),
                 limit=safe_limit,
                 rebuild=rebuild_index,
+                    progress=progress,
             ),
+        }
+
+    def doc_info(
+        self,
+        doc_roots: list[str | Path] | None = None,
+    ) -> dict[str, object]:
+        """Report version + structure facts for the configured doc roots.
+
+        In SSH mode this discovers documentation roots on the GUI/
+        documentation host and reads version/structure facts there. With
+        explicit *doc_roots* (or without a documentation runner) it
+        inspects local paths.
+
+        The payload schema is identical for every mode:
+        ``{"ok": bool, "doc_roots": [...]}``.
+        """
+        from virtuoso_bridge.virtuoso.docs_search import (
+            doc_root_info_local,
+            doc_root_info_remote,
+            resolve_doc_roots,
+        )
+        from virtuoso_bridge.virtuoso.skill_finder import SKILLFinder
+
+        if doc_roots:
+            roots = resolve_doc_roots(doc_roots)
+            return {
+                "ok": True,
+                "doc_roots": doc_root_info_local(roots),
+            }
+
+        runner = self.docs_runner
+        if runner is not None:
+            remote_roots = self._discover_remote_doc_roots(runner)
+            if not remote_roots:
+                return {"ok": True, "doc_roots": []}
+            return {
+                "ok": True,
+                "doc_roots": doc_root_info_remote(runner, remote_roots),
+            }
+
+        roots = resolve_doc_roots()
+        if not roots:
+            finder_root = SKILLFinder().discover(remote_runner=None)
+            if finder_root is not None:
+                roots = [finder_root.parent.parent.resolve()]
+        return {
+            "ok": True,
+            "doc_roots": doc_root_info_local(roots),
         }
 
 
@@ -1744,12 +2361,26 @@ let((result winName ciwNum)
         from virtuoso_bridge.virtuoso.development import guard_context, targeted_load
         effective_timeout = timeout if timeout is not None else self._timeout
         deadline = time.monotonic() + effective_timeout
+        # A remote-only absolute path has no local snapshot. Managed loads
+        # always require a real source and never silently fall back to this path.
+        if (isinstance(path, str) and path.startswith("/") and not Path(path).exists()
+                and not daemon_auth.project_profile(self._profile)
+                and all(value is None for value in (expected_sha256, expected_context,
+                        expected_environment, request_id, expected_files, prepared_receipt_path, target))
+                and not require_window and not save):
+            command = _load_il_skill(path)
+            result = self.execute_skill(command, timeout=effective_timeout, operation_class=OperationClass.MUTATING)
+            result.metadata.update(uploaded=False, skill_command=command)
+            if self._log_to_ciw and result.ok and deadline > time.monotonic():
+                self.ciw_log(f'printf("%s\\n" "[RAMIC] loaded {_escape_skill_string(path)}")',
+                             timeout=min(5, self._remaining_timeout(deadline)))
+            return result
         try:
             if save and target is None:
                 raise ValueError("Saving a development load requires an explicit target")
             prepared = prepare_script(self, path, timeout=self._remaining_timeout(deadline), expected_sha256=expected_sha256,
                                       **({"expected_files": expected_files} if expected_files is not None else {}))
-            skill_command = f'load("{_escape_for_skill_evalstring_source(prepared["artifact_path"])}")'
+            skill_command = _load_il_skill(prepared["artifact_path"])
             skill_command = managed_load_command(skill_command, prepared)
             if target is not None:
                 skill_command = targeted_load(skill_command, target, mode=mode, view_type=view_type,
@@ -1786,7 +2417,7 @@ let((result winName ciwNum)
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 self.ciw_log(
-                    f'printf("[RAMIC] loaded {_escape_skill_string(prepared["artifact_path"])}\\n")',
+                    f'printf("%s\\n" "[RAMIC] loaded {_escape_skill_string(prepared["artifact_path"])}")',
                     timeout=min(5, remaining),
                 )
 
@@ -1842,16 +2473,96 @@ let((result winName ciwNum)
 
     # -- private helpers ----------------------------------------------------
 
-    def _prepare_il_path(
-        self,
-        path: str | Path,
-        *,
-        timeout: float | None = None,
-    ) -> tuple[str, bool]:
-        """Return a uniquely owned content snapshot; paths are never reused."""
-        from virtuoso_bridge.script_loading import prepare_script
-        prepared = prepare_script(self, path, timeout=timeout)
-        return prepared["artifact_path"], prepared["uploaded"]
+    def _prepare_il_path(self, path: str | Path) -> tuple[str, bool]:
+        """Return (remote_path, uploaded) where uploaded=False means cache hit."""
+        p = Path(path)
+        if (self._tunnel is not None
+                and getattr(self._tunnel, "ssh_runner", None) is not None
+                and p.is_file()):
+            from virtuoso_bridge.transport.remote_paths import (
+                default_virtuoso_bridge_dir,
+                resolve_client_id,
+                resolve_remote_scratch_root,
+                resolve_remote_username,
+            )
+            from virtuoso_bridge.transport.tunnel import _profiled_bridge_leaf
+            work_dir = self._tunnel.remote_work_dir
+            if not work_dir:
+                upload_runner = (
+                    getattr(self._tunnel, "deployment_runner", None)
+                    or self._tunnel.ssh_runner
+                )
+                remote_username = resolve_remote_username(
+                    configured_user=getattr(self._tunnel, '_remote_user', None),
+                    runner=upload_runner,
+                )
+                scratch_root = resolve_remote_scratch_root(
+                    upload_runner, error_context="IL file upload"
+                )
+                work_dir = default_virtuoso_bridge_dir(
+                    remote_username,
+                    _profiled_bridge_leaf(getattr(self._tunnel, '_profile', None)),
+                    resolve_client_id(getattr(self._tunnel, '_profile', None)),
+                    root=scratch_root,
+                )
+            resolved_key = str(p.resolve())
+            path_tag = hashlib.sha256(resolved_key.encode("utf-8")).hexdigest()[:12]
+            remote_dir = work_dir.rstrip("/")
+            remote_path = f"{remote_dir}/{path_tag}_{p.name}"
+            content = p.read_bytes()
+            digest = hashlib.sha256(content).hexdigest()
+            cached = self._il_upload_cache.get(resolved_key)
+            if cached and cached[0] == digest and cached[1] == _path_to_posix(remote_path):
+                return cached[1], False
+            up = self._tunnel.upload_text(content.decode("utf-8"), remote_path)
+            if up.returncode != 0:
+                raise RuntimeError(f"Failed to upload IL file {p.name}: {up.stderr.strip()}")
+            remote_posix = _path_to_posix(remote_path)
+            self._il_upload_cache[resolved_key] = (digest, remote_posix)
+            return remote_posix, True
+        return _path_to_posix(p), False
+
+    def _execute_legacy(self, skill_code: str, timeout: float, deadline: float,
+                        caps: dict[str, Any], bound: bool) -> bytes:
+        """A legacy endpoint has no ledger. Never replay an uncertain exchange."""
+        request_timeout = min(timeout, self._remaining_timeout(deadline))
+        payload: dict[str, Any] = {
+            "proto": daemon_auth.PROTOCOL_VERSION,
+            "skill": skill_code,
+            "timeout": request_timeout,
+        }
+        nonce: str | None = None
+        if self._daemon_token:
+            nonce = secrets.token_hex(16)
+            payload["nonce"] = nonce
+            binding_fields = {}
+            if bound:
+                payload.update(op="execute", daemon_instance=caps["daemon_instance"])
+                binding_fields["daemon_instance"] = caps["daemon_instance"]
+            sign = daemon_auth.bound_request_mac if bound else daemon_auth.request_mac
+            payload["mac"] = sign(
+                self._daemon_token,
+                nonce=nonce,
+                skill=skill_code,
+                timeout=request_timeout,
+                **binding_fields,
+            )
+        self._pending_nonce = nonce
+        try:
+            raw = self._exchange_payload(payload, deadline)
+            if self._daemon_token and nonce:
+                raw = daemon_auth.verify_response_bytes(raw, self._daemon_token, nonce)
+            return raw
+        except socket.timeout as exc:
+            raise _SkillRequestTimeout(dispatched=True) from exc
+        except daemon_auth.DaemonAuthError as exc:
+            self._daemon_caps = None
+            raise _SkillRequestTransportError(
+                OSError("Bridge authentication failed: " + str(exc)), dispatched=True,
+            ) from exc
+        except OSError as exc:
+            raise _SkillRequestTransportError(exc, dispatched=True) from exc
+
 
     def _execute_skill_once(
         self,
@@ -1866,13 +2577,34 @@ let((result winName ciwNum)
     ) -> bytes:
         # An explicit fork token retains the existing authenticated v3 transport.
         # New factories negotiate signed capabilities before sending any SKILL.
-        if self._daemon_token is None and callable(getattr(self._tunnel, "ensure_daemon_token", None)):
+        if (self._daemon_token is None and not getattr(self._tunnel, "_discover_instances", False)
+                and callable(getattr(self._tunnel, "ensure_daemon_token", None))):
             self.daemon_token = self._tunnel.ensure_daemon_token(timeout=self._remaining_timeout(deadline))
         project = daemon_auth.project_profile(self._profile)
         if project and (not self._daemon_token or protocol_version != 3):
             raise daemon_auth.DaemonAuthError("Project requires authenticated v3")
-        signed = self._daemon_token is not None or not self._auth_token
-        caps = self._ensure_daemon_capabilities(deadline) if signed else {}
+        signed = self._daemon_token is not None or not self._auth_token or getattr(self._tunnel, "_discover_instances", False)
+        try:
+            caps = self._ensure_daemon_capabilities(deadline) if signed else {}
+        except _DaemonBusyError as exc:
+            return ("\x15" + str(exc)).encode("utf-8")
+        binding = caps.get("instance_bound_requests")
+        if binding is not None and (type(binding) is not int or binding not in (0, 1)):
+            raise daemon_auth.DaemonAuthError("Invalid instance-bound execution capabilities")
+        bound = type(binding) is int and binding == 1
+        if caps.get("instance_record") and not bound:
+            raise daemon_auth.DaemonAuthError(
+                "Registered daemon lacks instance-bound execution; load an updated "
+                "bridge bundle in the intended idle CIW before executing"
+            )
+        if bound and (caps.get("auth") != "on" or not self._daemon_token
+                      or not isinstance(caps.get("daemon_instance"), str)
+                      or not re.fullmatch(r"[0-9a-f]{32}", caps["daemon_instance"])):
+            raise daemon_auth.DaemonAuthError("Invalid instance-bound execution capabilities")
+        if signed and 3 not in caps.get("bridge_protocol_versions", []):
+            if project or exclusive:
+                raise daemon_auth.DaemonAuthError("daemon lacks exclusive v3 admission")
+            return self._execute_legacy(skill_code, timeout, deadline, caps, bound)
         nonce = None
         dispatched = False
         try:
@@ -1913,21 +2645,12 @@ let((result winName ciwNum)
                     if self._daemon_token:
                         nonce = secrets.token_hex(16)
                         request_payload["nonce"] = nonce
-                        request_payload["mac"] = daemon_auth.request_mac(
-                            self._daemon_token, nonce=nonce, skill=skill_code,
-                            timeout=request_timeout,
+                        if bound:
+                            request_payload["daemon_instance"] = caps["daemon_instance"]
+                        request_payload["frame_mac"] = daemon_auth.v3_request_mac(
+                            self._daemon_token, request_payload,
                         )
-                        if 3 in caps.get("bridge_protocol_versions", []):
-                            request_payload["frame_mac"] = daemon_auth.v3_request_mac(
-                                self._daemon_token, request_payload,
-                            )
-                            request_payload["mac"] = request_payload["frame_mac"]
-                        else:
-                            # Upstream v1 endpoints do not implement fork ledger fields.
-                            for key in ("protocol_version", "supported_protocol_versions", "request_id", "operation_class"):
-                                request_payload.pop(key, None)
-                            if exclusive:
-                                raise daemon_auth.DaemonAuthError("daemon lacks exclusive v3 admission")
+                        request_payload["mac"] = request_payload["frame_mac"]
                 self._pending_nonce = nonce
                 payload = json.dumps(request_payload).encode("utf-8")
                 s.settimeout(self._remaining_timeout(deadline))
@@ -1962,6 +2685,15 @@ let((result winName ciwNum)
                         ) from exc
                     if raw[1:].startswith(_V3_MAGIC):
                         raw = raw[1:]
+                    # Older unbound peers can acknowledge a read-only query
+                    # with a signed STX. Never use it as proof of a mutation.
+                    elif protocol_version == 3 and (
+                        project or bound or exclusive or operation_class != OperationClass.READ_ONLY
+                        or not raw.startswith(b"\x02")
+                    ):
+                        raise _SkillRequestTransportError(
+                            OSError("Expected signed protocol-v3 response frame"), dispatched=True,
+                        )
                 return raw
         except socket.timeout as exc:
             raise _SkillRequestTimeout(dispatched=dispatched) from exc
@@ -2139,7 +2871,7 @@ let((result winName ciwNum)
                 protocol_version=2,
             )
         base_metadata["frame_integrity"] = "legacy_unframed"
-        if "TimeoutError" in raw_text:
+        if raw_text.startswith(_NAK + "TimeoutError"):
             return VirtuosoResult(
                 status=ExecutionStatus.ERROR,
                 errors=["SKILL execution timeout in Virtuoso"],
@@ -2162,13 +2894,18 @@ let((result winName ciwNum)
             )
         if raw_text.startswith(_NAK):
             error_text = raw_text[1:]
+            message = _skill_error_text(error_text)
+            if request_id is None and request_digest_sha256 is None:
+                base_metadata = {}
+            if message != error_text:
+                base_metadata["skill_error"] = error_text
             if error_text in {
                 "REQUEST_ALREADY_SEEN_NO_CACHED_RESPONSE",
                 "RESPONSE_DRAIN_TIMEOUT_DAEMON_RETIRED",
                 "RESPONSE_TOO_LARGE",
             }:
                 completion = CompletionStatus.TIMED_OUT_UNKNOWN
-            elif error_text.startswith("BRIDGE_BUSY") or error_text in {
+            elif error_text in _RETRYABLE_BUSY_ERRORS or error_text.startswith("BRIDGE_BUSY") or error_text in {
                 "AUTH_REQUIRED",
                 "PROTOCOL_V2_REQUIRED",
                 "BRIDGE_RETIRED",
@@ -2182,7 +2919,7 @@ let((result winName ciwNum)
                 completion = CompletionStatus.CONFIRMED
             return VirtuosoResult(
                 status=ExecutionStatus.ERROR,
-                errors=[error_text],
+                errors=[message],
                 execution_time=elapsed,
                 metadata=base_metadata,
                 operation_class=operation_class,
@@ -2247,32 +2984,10 @@ let((result winName ciwNum)
             self._daemon_caps = None
         self._daemon_token = value
 
-    @property
-    def remote_virtuoso_pid(self) -> int | None:
-        """PID of the remote Virtuoso instance, once :meth:`get_virtuoso_pid`
-        has run (None before that)."""
-        return self._remote_virtuoso_pid
 
-    def get_virtuoso_pid(self, timeout: int | None = None) -> int | None:
-        """PID of the Virtuoso process executing this client's SKILL.
-
-        Asked via ``getpid()`` through the token-authenticated channel, so
-        once authentication has succeeded the answer belongs to the daemon
-        that proved it holds your bridge token — a squatted port cannot
-        produce one.  The value is cached for the client's lifetime and is
-        what ``daemon_guard`` cross-checks over SSH (``ps -o user=``).
-        """
-        if self._remote_virtuoso_pid is not None:
-            return self._remote_virtuoso_pid
-        result = self.execute_skill("getpid()", timeout=timeout if timeout is not None else 10)
-        if result.status != ExecutionStatus.SUCCESS:
-            return None
-        raw = (result.output or "").strip().strip('"')
-        if raw.isdigit():
-            self._remote_virtuoso_pid = int(raw)
-        return self._remote_virtuoso_pid
-
-    def _exchange_payload(self, payload: dict[str, Any], deadline: float) -> bytes:
+    def _exchange_payload(
+        self, payload: dict[str, Any], deadline: float, *, max_response_bytes: int | None = None,
+    ) -> bytes:
         """Send one JSON request and collect the raw response bytes."""
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(self._remaining_timeout(deadline))
@@ -2284,17 +2999,29 @@ let((result winName ciwNum)
             s.sendall(json.dumps(payload).encode("utf-8"))
             s.shutdown(socket.SHUT_WR)
             chunks: list[bytes] = []
+            received = 0
             while True:
                 s.settimeout(self._remaining_timeout(deadline))
                 chunk = s.recv(_RECV_BUF_SIZE)
                 if not chunk:
                     break
+                received += len(chunk)
+                if max_response_bytes is not None and received > max_response_bytes:
+                    raise OSError("Daemon response exceeds the recoverable receipt size bound")
                 chunks.append(chunk)
-                if sum(map(len, chunks)) > _MAX_CLIENT_RESPONSE_BYTES:
+                if received > _MAX_CLIENT_RESPONSE_BYTES:
                     raise daemon_auth.DaemonAuthError("capability response exceeds size limit")
             raw = b"".join(chunks)
             logger.debug("TCP received %d bytes", len(raw))
             return raw
+
+    def use_current_selection(self) -> None:
+        """Keep the caller's freshly selected record; still authenticate hello.
+
+        Read-only diagnostics and explicit lifecycle operations must not
+        reconcile a vanished selection by silently connecting to another CIW.
+        """
+        self._selection_reconciled = True
 
     def _build_hello_payload(self) -> dict[str, Any]:
         nonce = secrets.token_hex(16)
@@ -2320,8 +3047,8 @@ let((result winName ciwNum)
         except json.JSONDecodeError:
             raise daemon_auth.DaemonAuthError(
                 "daemon sent an unparseable capability payload — it predates "
-                "bridge token auth; run `virtuoso-bridge restart` (or re-load "
-                "virtuoso_setup.il in the CIW) to upgrade it"
+                "bridge token auth; prepare updated code, then explicitly stop/wait/load "
+                "the setup in the intended idle CIW. A plain restart does not deploy files or reload the setup"
             )
         if not isinstance(caps, dict):
             raise daemon_auth.DaemonAuthError(
@@ -2368,25 +3095,79 @@ let((result winName ciwNum)
             raise daemon_auth.DaemonAuthError("Invalid project signing or endpoint")
         if self._expected_ciw_pid is not None and not self._daemon_token:
             raise daemon_auth.DaemonAuthError("PID checks require authenticated capabilities")
-        if self._daemon_caps is not None and not refresh and not project and self._expected_ciw_pid is None:
+        expected = getattr(self._tunnel, "instance_record", None)
+        if getattr(self._tunnel, "_discover_instances", False):
+            if expected is None and not getattr(self, "_selection_reconciled", False):
+                # An existing legacy tunnel is not a reason to skip discovery.
+                # Resolve before transmitting anything, then use the credential
+                # appropriate to the selected registered or legacy endpoint.
+                self._tunnel.discover_instance(provision=False)
+                self._tunnel.ensure_tunnel()
+                self._port = self._tunnel.port
+                self.daemon_token = self._tunnel.ensure_daemon_token()
+                expected = self._tunnel.instance_record
+                self._selection_reconciled = True
+            from virtuoso_bridge.instance_discovery import validate_record
+            try:
+                if not getattr(self._tunnel, "_legacy_fallback", False):
+                    validate_record(expected)
+            except ValueError as exc:
+                raise daemon_auth.DaemonAuthError(
+                    "No valid Virtuoso instance selected. Run virtuoso-bridge start first: " + str(exc)
+                ) from exc
+            if expected and not getattr(self, "_selection_reconciled", False) and hasattr(self._tunnel, "reconcile_instance"):
+                changed = self._tunnel.reconcile_instance(max(1, int(deadline - time.monotonic())))
+                if changed:
+                    self._port = self._tunnel.port
+                    self.daemon_token = self._tunnel.daemon_token
+                    self._daemon_caps = None
+                expected = self._tunnel.instance_record
+                self._selection_reconciled = True
+        elif expected is not None and not isinstance(expected, dict):
+            raise daemon_auth.DaemonAuthError("Invalid expected instance record")
+        if (self._daemon_caps is not None and not refresh and not project and self._expected_ciw_pid is None
+                and (not expected or self._daemon_caps.get("instance_record") == expected)):
             return self._daemon_caps
-        payload = self._build_hello_payload()
-        nonce = payload["nonce"]
-        raw = self._exchange_payload(payload, deadline)
+        busy_delay = _BUSY_RETRY_FIRST_DELAY
+        while True:
+            payload = self._build_hello_payload()
+            nonce = payload["nonce"]
+            raw = self._exchange_payload(payload, deadline)
 
-        if project and (raw[:1] != b"\x02" or not daemon_auth.looks_like_hex_mac(raw[1:])):
-            raise daemon_auth.DaemonAuthError("Project requires signed hello. Check identity and pending requests.")
-        if raw[:1] == b"\x15":
-            message = raw[1:].decode("utf-8", errors="ignore").strip()
+            if project and (raw[:1] not in (b"\x02", b"\x15") or not daemon_auth.looks_like_hex_mac(raw[1:])):
+                raise daemon_auth.DaemonAuthError("Project requires signed hello. Check identity and pending requests.")
+            if raw[:1] != b"\x15":
+                break
+            retryable_busy: str | None = None
+            if self._daemon_token and daemon_auth.looks_like_hex_mac(raw[1:]):
+                verified = daemon_auth.verify_response_bytes(raw, self._daemon_token, nonce)
+                message = verified[1:].decode("utf-8", errors="ignore").strip()
+                if message in _RETRYABLE_BUSY_ERRORS:
+                    retryable_busy = message
+            else:
+                message = raw[1:].decode("utf-8", errors="ignore").strip()
+                if (
+                    not self._daemon_token
+                    and daemon_auth.allow_unauthenticated()
+                    and message in _RETRYABLE_BUSY_ERRORS
+                ):
+                    retryable_busy = message
+            if retryable_busy is not None:
+                if time.monotonic() + busy_delay < deadline:
+                    self._handshake_busy_retries += 1
+                    time.sleep(busy_delay)
+                    busy_delay = min(busy_delay * 2, _BUSY_RETRY_MAX_DELAY)
+                    continue
+                raise _DaemonBusyError(retryable_busy)
             if message.startswith("AuthError"):
                 # Authenticated daemon refused our token: it belongs to a
                 # different user (or the token was rotated).
                 raise daemon_auth.DaemonAuthError(message)
             raise daemon_auth.DaemonAuthError(
                 "daemon did not answer the bridge capability handshake — it "
-                "predates bridge token auth or runs with auth disabled; run "
-                "`virtuoso-bridge restart` (or re-load virtuoso_setup.il in "
-                "the CIW) to upgrade it"
+                "predates bridge token auth or runs with auth disabled; prepare an updated "
+                "setup, then explicitly stop/wait/load it in the intended idle CIW. "
+                "A plain restart does not deploy files or reload the setup"
             )
         if raw[:1] != b"\x02":
             raise daemon_auth.DaemonAuthError(
@@ -2414,8 +3195,8 @@ let((result winName ciwNum)
             if caps.get("auth") != "off":
                 raise daemon_auth.DaemonAuthError(
                     "daemon did not authenticate its handshake response — "
-                    "run `virtuoso-bridge restart` (or re-load "
-                    "virtuoso_setup.il in the CIW) to upgrade it"
+                    "prepare an updated setup, then explicitly stop/wait/load it in the "
+                    "intended idle CIW. A plain restart does not deploy files or reload the setup"
                 )
             if not daemon_auth.allow_unauthenticated():
                 raise daemon_auth.DaemonAuthError(
@@ -2455,6 +3236,18 @@ let((result winName ciwNum)
                         or not caps.get("virtuoso_pid")
                         or 3 not in caps.get("bridge_protocol_versions", [])):
             raise daemon_auth.DaemonAuthError("Signed project identity or protocol mismatch")
+        expected = getattr(self._tunnel, "instance_record", None)
+        if getattr(self._tunnel, "_legacy_fallback", False) and caps.get("instance_record"):
+            raise daemon_auth.DaemonAuthError(
+                "Registered daemon is absent from discovery; inspect the registry root before connecting"
+            )
+        if isinstance(expected, dict) and (
+            caps.get("auth") != "on" or caps.get("instance_record") != expected
+        ):
+            raise daemon_auth.DaemonAuthError(
+                "Authenticated daemon does not match the discovered instance; run start again"
+            )
+
         # Free identity data from the (signed, when auth is on) handshake.
         pid = caps.get("virtuoso_pid")
         if isinstance(pid, int) and pid > 0:
@@ -2462,55 +3255,6 @@ let((result winName ciwNum)
         self._daemon_caps = caps
         return caps
 
-    def doc_info(
-        self,
-        doc_roots: list[str | Path] | None = None,
-    ) -> dict[str, object]:
-        """Report version + structure facts for the configured doc roots.
-
-        In SSH mode this discovers documentation roots on the GUI/
-        documentation host and reads version/structure facts there. With
-        explicit *doc_roots* (or without a documentation runner) it
-        inspects local paths.
-
-        The payload schema is identical for every mode:
-        ``{"ok": bool, "doc_roots": [...]}``.
-        """
-        from virtuoso_bridge.virtuoso.docs_search import (
-            discover_remote_doc_roots,
-            doc_root_info_local,
-            doc_root_info_remote,
-            resolve_doc_roots,
-        )
-        from virtuoso_bridge.virtuoso.skill_finder import SKILLFinder
-
-        if doc_roots:
-            roots = resolve_doc_roots(doc_roots)
-            return {
-                "ok": True,
-                "doc_roots": doc_root_info_local(roots),
-            }
-
-        runner = self.docs_runner
-        if runner is not None:
-            profile = getattr(self._tunnel, "_profile", None) if self._tunnel else None
-            remote_roots = discover_remote_doc_roots(runner, profile=profile)
-            if not remote_roots:
-                return {"ok": True, "doc_roots": []}
-            return {
-                "ok": True,
-                "doc_roots": doc_root_info_remote(runner, remote_roots),
-            }
-
-        roots = resolve_doc_roots()
-        if not roots:
-            finder_root = SKILLFinder().discover(remote_runner=None)
-            if finder_root is not None:
-                roots = [finder_root.parent.parent.resolve()]
-        return {
-            "ok": True,
-            "doc_roots": doc_root_info_local(roots),
-        }
 
 def _acquire_daemon_token(ssh: Any) -> str | None:
     """Token for the daemon behind *ssh* (SSH-fetched) or the local machine.

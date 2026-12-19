@@ -1,6 +1,7 @@
 """Offline project CIW, capture, deployment and SSH ownership checks."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -118,7 +119,7 @@ def test_screenshot_real_cli_profile_and_signed_pid(project, monkeypatch, pid):
 def test_screenshot_explicit_profile_without_pid(project, monkeypatch, profile):
     clients = []
     fake = Box(screenshot=lambda **kw: Box(status=ExecutionStatus.SUCCESS, output="fixture"))
-    monkeypatch.setattr(VC, "from_env", lambda **kw: clients.append(kw) or fake)
+    monkeypatch.setattr(VC, "from_env", lambda **kw: clients.append(kw) or contextlib.nullcontext(fake))
     assert cli.main(["screenshot", "ciw", "-p", profile]) == 0
     assert clients == [{"profile": profile}]
 

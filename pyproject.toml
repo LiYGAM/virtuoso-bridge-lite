@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "virtuoso-bridge"
-version = "0.8.0"
+version = "1.0.0"
 description = "Lightweight Python bridge for Cadence Virtuoso SKILL execution and Spectre simulation"
 requires-python = ">=3.9"
 dependencies = [
@@ -25,9 +25,17 @@ visio = ["pywin32; sys_platform == 'win32'"]
 # Persistent SSH transport with real multi-session multiplexing. This avoids
 # Windows OpenSSH ControlMaster limitations while keeping local mode lightweight.
 ssh = ["paramiko>=3.5", "PySocks>=1.7.1"]
+# Optional labels and legends on MCP waveform PNG previews. Without Pillow the
+# image remains available and its axes/legend are supplied as tool text.
+mcp-visuals = ["Pillow>=10.0"]
 # Complete test environment, including the optional SSH backend exercised by
 # the transport suite.
-dev = ["pytest>=7.0", "paramiko>=3.5", "PySocks>=1.7.1"]
+dev = [
+    "jsonschema>=4.18",
+    "pytest>=7.0",
+    "paramiko>=3.5",
+    "PySocks>=1.7.1",
+]
 
 [project.scripts]
 virtuoso-bridge = "virtuoso_bridge.cli:main"
@@ -39,6 +47,7 @@ where = ["src"]
 "virtuoso_bridge.resources" = [".env_template", "*.il"]
 "virtuoso_bridge.virtuoso.basic.resources" = ["*.il", "*.py"]
 "virtuoso_bridge.virtuoso.maestro" = ["*.yaml"]
+"virtuoso_bridge.virtuoso.schematic" = ["*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

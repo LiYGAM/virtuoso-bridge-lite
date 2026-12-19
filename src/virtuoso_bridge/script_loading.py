@@ -60,16 +60,19 @@ def prepare_script(client, path, *, timeout=None, expected_sha256=None, expected
     load_id = uuid.uuid4().hex
     relative = f"script-loads/{source_key}/{bundle_digest}/{load_id}"
     tunnel = getattr(client, "_tunnel", None)
+    if tunnel is not None and getattr(tunnel, "ssh_runner", True) is None:
+        tunnel = None
     if tunnel is not None:
         from virtuoso_bridge.transport.remote_paths import (
-            default_virtuoso_bridge_dir, resolve_client_id, resolve_remote_username,
+            default_virtuoso_bridge_dir, resolve_client_id, resolve_remote_username, resolve_remote_scratch_root,
         )
         from virtuoso_bridge.transport.tunnel import _profiled_bridge_leaf
         root = tunnel.remote_work_dir
         if not root:
             user = resolve_remote_username(configured_user=getattr(tunnel, "_remote_user", None), runner=tunnel.ssh_runner)
             root = default_virtuoso_bridge_dir(user, _profiled_bridge_leaf(getattr(tunnel, "_profile", None)),
-                                               resolve_client_id(getattr(tunnel, "_profile", None)))
+                                               resolve_client_id(getattr(tunnel, "_profile", None)),
+                                               root=resolve_remote_scratch_root(tunnel.ssh_runner))
         artifact_root = root.rstrip("/") + "/" + relative
         for item in bundle_items:
             data = captured[Path(item["source_path"])].decode("utf-8")
@@ -78,7 +81,7 @@ def prepare_script(client, path, *, timeout=None, expected_sha256=None, expected
             if result.returncode:
                 raise RuntimeError(f"Script upload failed: {result.stderr.strip()}")
     else:
-        artifact_root = (tmp_dir() / relative).as_posix()
+        artifact_root = (tmp_dir() / "script-loads" / load_id).as_posix()
         for item in bundle_items:
             artifact_path = Path(artifact_root) / item["relative_path"]
             artifact_path.parent.mkdir(parents=True, exist_ok=True)
@@ -112,7 +115,7 @@ def write_receipt(client, receipt):
     directory = receipt_directory(client)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / (receipt["load_id"] + ".json")
-    temporary = directory / (receipt["load_id"] + "." + uuid.uuid4().hex + ".tmp")
+    temporary = directory / (uuid.uuid4().hex + ".tmp")
     temporary.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(temporary, path)
     return str(path)

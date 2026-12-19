@@ -53,7 +53,7 @@ def test_exclusive_upload_preserves_existing_files_and_shell_state(tmp_path, per
 
 
 def test_split_host_state_reuses_port_only_for_the_same_roles(monkeypatch, tmp_path):
-    monkeypatch.setattr("virtuoso_bridge.transport.tunnel._state_file", lambda profile: tmp_path / "state.json")
+    monkeypatch.setattr("virtuoso_bridge.transport.tunnel._state_file", lambda profile, target=None: tmp_path / ("target.json" if target else "state.json"))
     monkeypatch.setattr("virtuoso_bridge.transport.tunnel.state_dir", lambda: tmp_path)
     monkeypatch.setattr("virtuoso_bridge.transport.tunnel.load_vb_env", lambda: None)
     monkeypatch.setattr("virtuoso_bridge.transport.ssh.load_vb_env", lambda: None)
@@ -70,6 +70,7 @@ def test_split_host_state_reuses_port_only_for_the_same_roles(monkeypatch, tmp_p
     client = SSHClient(remote_host="legacy", daemon_host="compute", gui_host="gui",
                        deploy_host="gui", spectre_host="simulator", remote_user="designer",
                        port=65001, local_port=65002, profile="merge")
+    monkeypatch.setattr(client, "_require_runner", lambda: type("Runner", (), {"tunnel_pid": 12345, "tunnel_identity": {"pid": 12345}})())
     client.save_state()
     assert SSHClient.staged_profile_config_matches_current("merge")
     restored = SSHClient.from_env(profile="merge", create_auth_token=False)

@@ -47,21 +47,26 @@ def test_queue_deadline_never_dispatches_expired_work(variant, times, expired):
         'sys': SimpleNamespace(stdin=SimpleNamespace(buffer=stdin) if variant == '3' else stdin,
                                stdout=SimpleNamespace(buffer=output) if variant == '3' else output),
         'json': json, '_RESPONSE_DRAIN_WARNING_SECONDS': 10,
-        'watchdog_callback': lambda *a: None,
+        '_ledger_watchdog': lambda *a: None, 'RequestNotStarted': RuntimeError,
+        'late_wait_warning_callback': lambda *a: None,
+        '_RECOVERY': SimpleNamespace(try_begin_legacy=lambda: (True, ''), finish_legacy=lambda _: None),
         'read_until_delimiter': lambda *a, **kw: (_ for _ in ()).throw(StopIteration()),
     }
     # Stop after the first response read to observe the dispatch budget.
     class StopAfterDispatch(BaseException): pass
-    ns['read_until_delimiter'] = lambda *a, **kw: (_ for _ in ()).throw(StopAfterDispatch())
+    def transmit(skill):
+        output.write(skill.encode() if variant == "3" else skill)
+        raise StopAfterDispatch()
+    ns['_transmit_and_read'] = transmit
     _load_functions('ramic_bridge_daemon_' + variant + '.py',
-                    {'handle_external_connection', '_expire_queued_request',
+                    {'_execute_admitted', '_expire_queued_request',
                      'RequestProtocolError', 'ResponseStreamClosed', 'ResponseDrainTimeout'}, ns)
     class LegacyString(str):
         def encode(self, *args): return self
     code = LegacyString('reviewMutation()') if variant == '27' else 'reviewMutation()'
     admitted = (object(), None, code, 5.0, 'r', 'mutating', 3, 'a' * 64, 'g', False, 5.0)
     try:
-        ns['handle_external_connection'](admitted)
+        ns['_execute_admitted'](admitted)
     except StopAfterDispatch:
         assert not expired
     assert closed == [True]
@@ -72,7 +77,7 @@ def test_queue_deadline_never_dispatches_expired_work(variant, times, expired):
         assert entry['pre_dispatch_proof']['request_generation'] == 'g'
         assert len(sent) == 1
     else:
-        assert output.getvalue() and timers == [1.0]
+        assert output.getvalue() and timers == [1.0, 11.0]
         assert entry['state'] == 'queued'  # The spy did not fabricate terminal proof.
 
 

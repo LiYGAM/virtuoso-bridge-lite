@@ -649,7 +649,7 @@ def test_helper_exports_auto_detected_display(monkeypatch, capsys) -> None:
 
     def fake_dismiss_window(display, win_id, *args, **kwargs):
         calls.append((display, win_id, helper.os.environ.get("DISPLAY")))
-        return {"dismissed": win_id}
+        return {"dismissed": win_id, "closure_confirmed": True}
 
     monkeypatch.delenv("DISPLAY", raising=False)
     monkeypatch.setattr(
@@ -738,12 +738,16 @@ WM_CLASS(STRING) = "virtuoso", "virtuoso"
 
     assert len(windows) == 1
     assert windows[0]["kind"] == "ciw"
-    assert windows[0]["title"] == "Virtuoso 6.1.8-64b - Log: /tmp/virtuoso.log"
+    assert windows[0]["title"] == "Virtuoso\u00ae 6.1.8-64b - Log: /tmp/virtuoso.log"
 
 
 def test_bootstrap_refuses_non_ciw_and_injects_only_generated_load(monkeypatch) -> None:
     helper = _load_helper_module()
     typed = []
+    monkeypatch.setattr(helper, "_bounded_check_output", lambda *a, **k:
+                        '_NET_WM_PID(CARDINAL) = 123\nWM_CLIENT_MACHINE(STRING) = "fixture"')
+    monkeypatch.setattr(helper, "_local_hostnames", lambda env: {"fixture"})
+    monkeypatch.setattr(helper, "_read_process_x11_env", lambda pid: {"DISPLAY": ":7"})
 
     monkeypatch.setattr(
         helper,
@@ -779,6 +783,7 @@ def test_bootstrap_refuses_non_ciw_and_injects_only_generated_load(monkeypatch) 
     result = helper.bootstrap_ciw(":7", "0xframe", "/shared/virtuoso_setup.il")
 
     assert "error" not in result
+    assert result["pid"] == 123
     assert typed == [(":7", "0xciw", 'load("/shared/virtuoso_setup.il")')]
 
 
@@ -945,7 +950,7 @@ def test_explicit_window_actions_require_one_display_and_restore_auth(
 
     def capture(display, target, *args, **kwargs):
         calls.append((display, target, helper.os.environ.get("XAUTHORITY")))
-        return {"dismissed": target} if operation == "dismiss" else {"sent": False}
+        return {"dismissed": target, "closure_confirmed": True} if operation == "dismiss" else {"sent": False}
 
     monkeypatch.setattr(helper, "dismiss_window", capture)
     monkeypatch.setattr(helper, "window_input", capture)

@@ -18,7 +18,14 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
-from virtuoso_bridge.env import default_user_env_path, load_vb_env, set_runtime_env_file
+from virtuoso_bridge.env import (
+    default_user_env_path,
+    is_parent_directory_env,
+    load_vb_env,
+    mark_env_reported,
+    set_runtime_env_file,
+)
+from virtuoso_bridge.cadence_env import CadenceEnvironment
 from virtuoso_bridge.models import OperationClass
 from virtuoso_bridge.transport.remote_roles import remote_host_roles_from_os
 from virtuoso_bridge.transport.ssh import (
@@ -50,9 +57,8 @@ def _generate_env_template(
     import getpass
     from virtuoso_bridge.virtuoso.basic.bridge import _default_remote_port
 
-    # Port hash follows the *remote* username when provided — otherwise
-    # fall back to the local user so existing init-without-args still
-    # picks a stable per-machine default.
+    # Keep a deterministic local-forward default, independent of the
+    # OS-assigned daemon port. Use the remote user when supplied.
     port_user = remote_user
     if not port_user:
         try:
@@ -61,9 +67,7 @@ def _generate_env_template(
             port_user = ""
     remote_port = _default_remote_port(port_user)
     local_port = remote_port + 1
-    text = _env_template_path().read_text(encoding="utf-8").format(
-        remote_port=remote_port, local_port=local_port
-    )
+    text = _env_template_path().read_text(encoding="utf-8").format(local_port=local_port)
 
     def _sub_line(pattern: str, replacement: str) -> str:
         return re.sub(
@@ -86,14 +90,16 @@ _PRINTED_ENV_PATH: Path | None = None
 
 def _load_cli_env() -> Path | None:
     global _PRINTED_ENV_PATH
-    env_path = load_vb_env()
+    env_path = load_vb_env(report_parent=False)
     if env_path is not None and env_path != _PRINTED_ENV_PATH:
-        print(f"using .env: {env_path}", file=sys.stderr)
+        suffix = " (from a parent directory; --env FILE pins another)" if is_parent_directory_env(env_path) else ""
+        print(f"using .env: {env_path}{suffix}", file=sys.stderr)
         _PRINTED_ENV_PATH = env_path
+        mark_env_reported(env_path)
     return env_path
 
 
-def cli_profile(*, action: str, profile: str | None = None) -> int:
+def cli_profile(*, action: str, profile: str | None = None, json_output: bool = False) -> int:
     """Inspect or edit profile bindings."""
     from virtuoso_bridge.profile import (
         bind_venv_profile,
@@ -101,6 +107,26 @@ def cli_profile(*, action: str, profile: str | None = None) -> int:
         read_venv_profile,
         resolve_profile_info,
     )
+
+    if action == "list":
+        import json
+        from virtuoso_bridge.profile_inventory import list_profiles
+
+        try:
+            rows = list_profiles()
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"error": str(exc)}) if json_output else f"profile list failed: {exc}")
+            return 1
+        if json_output:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        else:
+            for row in rows:
+                print(f"{row['profile'] or '(default)'}: {row['host']}:{row['port']} "
+                      f"process={row['process']} version={row['process_version']} "
+                      f"variant={row['process_variant']} resolved={row['resolved']}")
+                for error in row["errors"]:
+                    print(f"  {error}")
+        return 0 if all(row["resolved"] for row in rows) else 1
 
     if action == "bind":
         if profile is None:
@@ -195,11 +221,30 @@ def _format_ssh_failure(ssh_env) -> None:
     print("  For a local VM, use the VM's IP (run `ip addr` inside the VM).")
 
 
-def _start_one_profile(
-    profile: str | None,
-    *,
-    _deadline: float | None = None,
-) -> int:
+def _print_start_load_line(state: dict | None) -> None:
+    """Print the CIW command that loads the deployed bridge setup."""
+    setup_path = (state or {}).get("setup_path")
+    if setup_path:
+        print(f"  Load in Virtuoso CIW: load(\"{setup_path}\")")
+
+
+def _print_replaced_setup_warning(ssh) -> None:
+    """Warn when start rewrote a setup file that another port was using."""
+    old_port = getattr(ssh, "replaced_setup_port", None)
+    if old_port is None:
+        return
+    if getattr(ssh, "_discover_instances", False):
+        print(f"  [warning] Replaced a setup for port {old_port}; {ssh.setup_path} now uses "
+              "an OS-assigned port. The generated bootstrap is shared by this account.")
+        return
+    print(
+        f"  [warning] This replaced {ssh.setup_path}, which started the daemon on port "
+        f"{old_port}; anything that loads it, such as .cdsinit, now uses port {ssh.remote_port}. "
+        "Give each configuration its own profile (-p) or VB_CLIENT_ID to keep both."
+    )
+
+
+def _start_one_profile(profile: str | None, selected_port: int | None = None, *, _deadline: float | None = None, replace_setup: bool = False) -> int:
     """Start tunnel for a single profile (thread-safe, uses explicit profile)."""
     suffix = f"_{profile}" if profile else ""
     roles = remote_host_roles_from_os(profile, load=False)
@@ -217,7 +262,8 @@ def _start_one_profile(
     from virtuoso_bridge.daemon_auth import project_profile
 
     project = project_profile(profile)
-    if SSHClient.is_running(profile):
+    if (selected_port is None and not replace_setup and os.getenv(f"VB_AUTO_SESSIONS{suffix}") != "1"
+            and SSHClient.is_running(profile)):
         profile_matcher = getattr(
             SSHClient,
             "staged_profile_config_matches_current",
@@ -308,8 +354,11 @@ def _start_one_profile(
     ssh = SSHClient.from_env(
         keep_remote_files=True,
         profile=profile,
+        selected_port=selected_port,
         allow_remote_bind=_CLI_ALLOW_REMOTE_BIND[0],
     )
+    if replace_setup:
+        ssh.allow_setup_replacement()
     try:
         started = time.monotonic()
         try:
@@ -325,6 +374,17 @@ def _start_one_profile(
                     timeout=_restart_remaining(_deadline, "resource staging")
                 )
         except Exception as exc:
+            from virtuoso_bridge.instance_discovery import InstanceConnectionError, InstanceSelectionError
+            from virtuoso_bridge.transport.tunnel import RetainedTunnelStateError
+            if isinstance(exc, (InstanceSelectionError, InstanceConnectionError)):
+                print(str(exc))
+                return 1
+            if isinstance(exc, RetainedTunnelStateError):
+                # A local state file, not SSH: say so instead of blaming the host.
+                print(str(exc))
+                print("  Inspect it with `virtuoso-bridge status --inspect-state`"
+                      f"{' -p ' + profile if profile else ''}; a profile (-p NAME) keeps separate state.")
+                return 1
             if not is_local:
                 _format_ssh_failure(remote_ssh_env_from_os(profile))
                 msg = str(exc).strip()
@@ -335,17 +395,25 @@ def _start_one_profile(
             return 1
         elapsed = time.monotonic() - started
         print(f"tunnel.warm = {_fmt(elapsed)}")
+        if getattr(ssh, "daemon_compatibility", None):
+            print(ssh.daemon_compatibility)
+        record = getattr(ssh, "instance_record", None)
+        if isinstance(record, dict):
+            print("Connected to Virtuoso: port={port} pid={pid} working_dir={work_dir!r}".format(**record))
+        if not is_local and elapsed >= 10:
+            print(
+                "  [hint] Slow setup includes deployment as well as SSH. If plain SSH "
+                "also stalls before authentication, ask the server administrator to check "
+                "reverse DNS, /etc/hosts and sshd UseDNS (common on local VM networks)."
+            )
 
         if is_local:
-            # For local mode, print setup_path for user to load in CIW
-            state = SSHClient.read_state(profile)
-            if state:
-                setup_path = state.get("setup_path")
-                if setup_path:
-                    print(f"  Load in Virtuoso CIW: load(\"{setup_path}\")")
+            _print_start_load_line(SSHClient.read_state(profile))
+            _print_replaced_setup_warning(ssh)
             return 0
 
-        if not _wait_for_tunnel_running(profile, timeout=min(5.0, _restart_remaining(_deadline, "tunnel settle")) if _deadline is not None else 5.0):
+        if not (_wait_for_tunnel_running(profile) if _deadline is None else
+                _wait_for_tunnel_running(profile, timeout=min(5.0, _restart_remaining(_deadline, "tunnel settle")))):
             print("[warning] Tunnel process exited shortly after start.")
             print("For foreground SSH diagnosis (stop it before retrying `start`):")
             ssh_env = remote_ssh_env_from_os(profile)
@@ -363,6 +431,8 @@ def _start_one_profile(
             print(f"  {manual_cmd}")
             return 1
 
+        _print_start_load_line(SSHClient.read_state(profile))
+        _print_replaced_setup_warning(ssh)
         return 0
     finally:
         ssh.close()
@@ -386,16 +456,21 @@ def _start_one() -> int:
     return _start_one_profile(_get_cli_profile())
 
 
-def cli_start() -> int:
+def cli_start(selected_port: int | None = None, *, replace_setup: bool = False) -> int:
     _load_cli_env()
     profile = _get_cli_profile()
     if profile is None:
         profiles = _discover_profiles()
         if len(profiles) > 1:
+            if selected_port is not None:
+                print("Select a profile with -p when using --port with multiple profiles.")
+                return 1
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(profiles)) as ex:
-                list(ex.map(_start_one_profile, profiles))
+                results = list(ex.map(lambda p: _start_one_profile(p, replace_setup=replace_setup), profiles))
+            if any(results):
+                return 1
             return cli_status()
-    return _start_one_profile(profile)
+    return _start_one_profile(profile, selected_port, replace_setup=replace_setup)
 
 
 # -- stop -------------------------------------------------------------------
@@ -420,26 +495,62 @@ def _stop_one() -> int:
     label = f" [{profile}]" if profile else ""
     from virtuoso_bridge.daemon_auth import project_profile
     if not project_profile(profile) and not SSHClient.is_running(profile):
+        retained = SSHClient.inspect_states(profile)
+        errors = [item for item in retained if item.get("error")]
+        if errors:
+            print("Cannot establish tunnel state; inspect these retained files:")
+            for item in errors:
+                print(f"  {item['path']!r}: {item['error']}")
+            print("Use status --inspect-state and the connection guide's legacy tunnel recovery procedure.")
+            return 1
+        targets = SSHClient.running_targets()
+        if targets:
+            print("No managed tunnel matches this selection. Other tunnels are retained:")
+            for other_profile, target in targets:
+                print(f"  profile={other_profile!r} target={target!r}")
+            print("Use the original --env/profile with stop --port PORT to target a retained tunnel.")
+            return 1
         print(f"No tunnel running{label}.")
         return 0
 
     ssh = SSHClient.from_env(keep_remote_files=True, profile=profile)
     try:
         ssh.stop()
+        print(f"Tunnel stopped{label}.")
+        return 0
     except RuntimeError as exc:
         print(f"Tunnel stop refused{label}: {exc}", file=sys.stderr)
         return 1
-    print(f"Tunnel stopped{label}.")
-    return 0
+    finally:
+        ssh.close()
 
 
-def cli_stop() -> int:
+def cli_stop(selected_port: int | None = None) -> int:
     _load_cli_env()
     if _get_cli_profile() is None:
         from virtuoso_bridge.daemon_auth import PROJECT_PORTS
         if any((p or "").lower() in PROJECT_PORTS for p in _discover_profiles()):
             print("Specify one profile with -p before stopping a project forward.", file=sys.stderr)
             return 1
+    if selected_port is not None:
+        from virtuoso_bridge.transport.tunnel import SSHClient
+        profile = _get_cli_profile()
+        if profile is None and len(_discover_profiles()) > 1:
+            print("Select a profile with -p when using --port with multiple profiles.")
+            return 1
+        ssh = SSHClient.from_env(keep_remote_files=True, profile=profile,
+                                 selected_port=selected_port, read_selection=False)
+        try:
+            state = SSHClient.read_state(profile, target=ssh.target)
+            if not SSHClient._state_is_live(state):
+                print(f"No live managed tunnel for exact target {ssh.target!r}.")
+                print("Use status --inspect-state with the original --env/profile to inspect retained or unsafe legacy files.")
+                return 1
+            ssh.stop()  # exact saved endpoint, no discovery or SKILL
+            print(f"Tunnel stopped for {ssh.target!r}.")
+            return 0
+        finally:
+            ssh.close()
     return _for_each_profile(_stop_one)
 
 
@@ -945,6 +1056,9 @@ def _restart_one(*, timeout: float = 30.0) -> int:
 
     if _project_hint(profile):
         return 1
+    suffix = f"_{profile}" if profile else ""
+    if os.getenv(f"VB_AUTO_SESSIONS{suffix}") == "1":
+        return 0 if _restart_selected_instance(profile) else 1
     rc = _start_one_profile(profile, _deadline=deadline)
     if rc != 0:
         return rc
@@ -970,6 +1084,26 @@ def _autoload_expected_setup(profile: str | None) -> str | None:
         or state.get("setup_path")
         or ""
     ) or None
+
+
+def _restart_selected_instance(profile: str | None) -> bool:
+    """Restart the saved authenticated CIW, then verify its replacement child."""
+    from virtuoso_bridge.transport.tunnel import SSHClient
+    label = f" [{profile}]" if profile else ""
+    print(f"Restarting daemon{label}...")
+    ssh = SSHClient.from_env(keep_remote_files=True, profile=profile)
+    try:
+        ssh.restart_instance()
+        print(f"Daemon restarted{label}; replacement instance authenticated at port {ssh.remote_port}.")
+        print("Restart did not deploy files or reload the setup. It reused the current loader, settings "
+              "and worker path; the new worker reads files at that path. To apply a prepared setup, "
+              "use the explicit stop/wait/load sequence in the connection guide's Status and restart section.")
+        return True
+    except Exception as exc:
+        print(f"[restart] {exc}")
+        return False
+    finally:
+        ssh.close()
 
 
 def _autoload_client(profile: str | None, *, create_auth_token: bool) -> object:
@@ -1049,6 +1183,13 @@ def cli_autoload(action: str, *, timeout: float = 10.0) -> int:
 
 # -- status -----------------------------------------------------------------
 
+def _close_quietly(resource: object) -> None:
+    """Close a client, tunnel, or SSH runner if it exposes ``close()``."""
+    close = getattr(resource, "close", None)
+    if callable(close):
+        close()
+
+
 def _state_or_local_daemon_token(
     state: dict | None, profile: str | None, *, ssh_client=None, timeout: float = 5.0,
 ) -> str | None:
@@ -1118,13 +1259,28 @@ def _project_hint(profile: str | None) -> bool:
     return True
 
 
+def _describe_lane(caps: dict | None) -> str:
+    """The daemon's IPC lane state from its handshake, unless it is idle."""
+    lane = (caps or {}).get("lane")
+    if not isinstance(lane, dict) or lane.get("state") in (None, "idle"):
+        return ""
+    text = str(lane.get("state"))
+    since_ms, now_ms = lane.get("since_ms"), (caps or {}).get("server_time_ms")
+    if isinstance(since_ms, int) and isinstance(now_ms, int) and now_ms >= since_ms:
+        text += f" for {(now_ms - since_ms) // 1000} s"
+    if lane.get("detail"):
+        text += f" ({lane['detail']})"
+    return text
+
+
 def _print_load_hint(setup_path: str) -> None:
     """Print CIW load command and .cdsinit auto-load suggestion."""
     print("\n  Load in Virtuoso CIW:")
     print(f"    load(\"{setup_path}\")")
     if setup_path.startswith("/tmp/"):
         print("\n  If CIW reports `load: can't access file`, its /tmp is isolated from SSH.")
-        print("  Set VB_REMOTE_SCRATCH_ROOT to a shared home/scratch directory, then restart.")
+        print("  Set VB_REMOTE_SCRATCH_ROOT to a shared home/scratch directory, prepare the setup, "
+              "then stop/wait/load it explicitly in the intended idle CIW.")
     print("\n  To auto-load on every Virtuoso startup, add to your .cdsinit:")
     print(f"    load(\"{setup_path}\")")
 
@@ -1146,7 +1302,7 @@ def _print_cross_user_daemon_failure(error: str) -> None:
     print(f"  Set {OVERRIDE_ENV}=1 only if this cross-user connection is intentional.")
 
 
-def _print_status() -> int:
+def _print_fixed_status() -> int:
     _load_cli_env()
     profile = _get_cli_profile()
     from virtuoso_bridge.transport.tunnel import (
@@ -1316,7 +1472,6 @@ def _print_status() -> int:
 
                 # Query Virtuoso environment info
                 for skill_expr, label in [
-                    ('getpid()', 'virtuoso pid'),
                     ('getHostName()', 'CIW host'),
                     ('getCurrentTime()', 'time'),
                     ('getVersion()', 'version'),
@@ -1378,150 +1533,201 @@ def _print_status() -> int:
     return 0 if running and daemon_user_ok else 1
 
 
+def _print_status(selected_port: int | None = None) -> int:
+    from virtuoso_bridge.daemon_auth import project_profile
+    from virtuoso_bridge import __version__
+    _load_cli_env()
+    profile = _get_cli_profile()
+    suffix = f"_{profile}" if profile else ""
+    if project_profile(profile) or (selected_port is None and os.getenv(f"VB_AUTO_SESSIONS{suffix}") != "1"):
+        return _print_fixed_status()
+    return _print_discovery_status(selected_port)
+
+
+def _print_discovery_status(selected_port: int | None = None) -> int:
+    from virtuoso_bridge import __version__
+    from virtuoso_bridge.instance_discovery import INSTANCE_COLUMNS, format_instances
+    from virtuoso_bridge.transport.tunnel import SSHClient
+    from virtuoso_bridge.virtuoso.basic.bridge import VirtuosoClient
+
+    _load_cli_env()
+    profile = _get_cli_profile()
+    label = f" [{profile}]" if profile else ""
+    print(f"  Virtuoso Bridge v{__version__}{label}")
+    ssh = None
+    state = None
+    try:
+        ssh = SSHClient.from_env(keep_remote_files=True, profile=profile, selected_port=selected_port)
+        state = SSHClient.read_state(profile)
+        print(f"  daemon host : {ssh.daemon_host!r}; user: {ssh.remote_user!r}")
+        print(f"  deploy      : {ssh.deploy_host!r}; GUI: {ssh.gui_host!r}; Spectre: {ssh.spectre_host!r}")
+        print(f"  SSH backend : {ssh.ssh_backend}; jump host: {ssh.jump_host!r}")
+        targets = SSHClient.running_targets()
+        if targets:
+            print("  managed tunnels: " + ", ".join(repr(target) for _, target in targets))
+        rows = ssh.list_instances() if ssh._discover_instances else []
+        saved = ssh.instance_record
+        # A saved choice is valid only while its complete identity is still live
+        # and still satisfies the configured directory and port selectors.
+        record = ssh.select_record(rows)
+        if record is None:
+            if not ssh._discover_instances or ssh.use_legacy_endpoint(rows):
+                state = SSHClient.read_state(profile, target=ssh.target)
+                if not SSHClient._state_is_live(state):
+                    print("[daemon] No saved connection to the configured legacy endpoint. Run virtuoso-bridge start.")
+                    if (state or {}).get("setup_path"):
+                        _print_load_hint(state["setup_path"])
+                    return 1
+                token = ssh.read_daemon_token()
+                client = VirtuosoClient(host="127.0.0.1", port=state["port"], timeout=5,
+                                        tunnel=ssh, daemon_token=token)
+                client.use_current_selection()
+                caps = client._ensure_daemon_capabilities(time.monotonic() + 5)
+                print(f"[daemon] OK - configured legacy endpoint {ssh.daemon_host}:{ssh.remote_port}")
+                print(f"  authentication: {caps.get('auth')}; Virtuoso PID: {caps.get('virtuoso_pid')}")
+                identity = ssh.read_daemon_identity()
+                if identity:
+                    print(f"  banner host: {identity.get('host')!r}; bind: {identity.get('bind')!r}")
+                _print_start_load_line(state)
+                return 0
+            print("\n[daemon] No matching live instance. Run virtuoso-bridge start for the load instruction.")
+            if (state or {}).get("setup_path"):
+                _print_load_hint(state["setup_path"])
+            return 1
+
+        print("\n[instance] " + INSTANCE_COLUMNS)
+        print(format_instances([record]))
+        state = SSHClient.read_state(profile)
+        if (saved != record or not state or state.get("remote_port") != record["port"]
+                or not SSHClient.is_running(profile)):
+            print("[daemon] AVAILABLE; no current connection to this instance.")
+            print(f"  Run virtuoso-bridge start --port {record['port']}")
+            return 1
+
+        ssh.instance_record = record
+        print(f"  endpoint    : localhost:{state['port']} -> {ssh.daemon_host}:{record['port']}")
+        token = ssh.read_daemon_token()
+        if not token:
+            raise RuntimeError("No readable private daemon credential; status did not provision one")
+        client = VirtuosoClient(host="127.0.0.1", port=state["port"], timeout=5,
+                                tunnel=ssh, daemon_token=token)
+        client.use_current_selection()
+        caps = client._ensure_daemon_capabilities(time.monotonic() + 5)
+        print("[daemon] OK - authenticated connection")
+        from virtuoso_bridge.instance_discovery import compatibility_message
+        print("  " + compatibility_message(caps))
+        lane = _describe_lane(caps)
+        if lane:
+            print(f"  lane: {lane}")
+        return 0
+    except Exception as exc:
+        print(f"\n[status] {exc}")
+        from virtuoso_bridge.instance_discovery import InstanceSelectionError
+        if not isinstance(exc, InstanceSelectionError) and (state or {}).get("setup_path"):
+            _print_load_hint(state["setup_path"])
+            _print_stale_daemon_hint()
+        return 1
+    finally:
+        if ssh is not None:
+            ssh.close()
+        try:
+            _print_spectre_status(profile, f"_{profile}" if profile else "")
+        except Exception as exc:
+            print(f"[spectre] Cannot inspect environment: {exc}")
+
+
+def cli_sessions(json_output: bool = False) -> int:
+    """List sessions without selecting, provisioning or deploying."""
+    import json
+    from virtuoso_bridge.instance_discovery import INSTANCE_COLUMNS, format_instances
+    from virtuoso_bridge.transport.tunnel import SSHClient
+    _load_cli_env()
+    ssh = SSHClient.from_env(keep_remote_files=True, profile=_get_cli_profile(), read_selection=False)
+    try:
+        rows = ssh.list_instances()
+        print(json.dumps(rows) if json_output else INSTANCE_COLUMNS + "\n" + format_instances(rows))
+        return 0
+    finally:
+        ssh.close()
+
+
 def _print_spectre_status(profile: str | None, suffix: str) -> None:
     """Check and print Spectre availability.
 
-    For local mode: uses shutil.which and subprocess locally.
-    For remote mode: SSH-based check via SSHClient.
-
-    Strategy (remote): try ``which spectre`` directly first (works when the
-    user's login shell already has Cadence on PATH).  If that fails and
-    VB_CADENCE_CSHRC is set, source it in a csh sub-shell and retry.
+    Probes exactly what a simulation runs: VB_SPECTRE_BIN (which may be a
+    site wrapper with arguments) or spectre on PATH, inside the configured
+    environment selector when there is one. Locally without a selector the
+    probe runs without a shell; otherwise over SSH.
     """
-    import shutil
     import subprocess
 
+    from virtuoso_bridge.spectre.runner import (
+        parse_spectre_probe,
+        probe_spectre_locally,
+        spectre_probe_script,
+    )
     from virtuoso_bridge.transport.tunnel import SSHClient, _is_localhost
 
     configured_host = remote_host_roles_from_os(profile, load=False).spectre_host or ""
     is_local = _is_localhost(configured_host) if configured_host else False
-
-    if is_local:
-        try:
-            spectre_bin = (
-                os.getenv(f"VB_SPECTRE_BIN{suffix}", "").strip()
-                or os.getenv("VB_SPECTRE_BIN", "").strip()
-            )
-            spectre_path = spectre_bin or shutil.which("spectre")
-            version = None
-            if spectre_path:
-                try:
-                    result = subprocess.run(
-                        [spectre_path, "-V"],
-                        capture_output=True, text=True, timeout=10,
-                    )
-                    for line in (result.stdout + result.stderr).splitlines():
-                        if line.strip().startswith("@(#)$CDS:"):
-                            version = line.strip()
-                            break
-                except Exception:
-                    pass
-            if spectre_path:
-                print("\n[spectre] OK")
-                print(f"  path    : {spectre_path}")
-                if version:
-                    print(f"  version : {version}")
-            else:
-                print("\n[spectre] NOT FOUND")
-        except Exception as e:
-            print(f"\n[spectre] error: {e}")
-        return
-
-    # Remote mode — SSH-based check
-    ssh = None
     try:
-        ssh = SSHClient.from_env(keep_remote_files=True, profile=profile)
-        runner = ssh.spectre_runner
-        if runner is None:
-            print("\n[spectre] local mode (no SSH runner)")
-            return
-        runner._verbose = False
+        environment = CadenceEnvironment.from_env(profile)
+    except ValueError as exc:
+        print(f"\n[spectre] configuration error: {exc}")
+        return
+    spectre_bin = (
+        os.getenv(f"VB_SPECTRE_BIN{suffix}", "").strip()
+        or os.getenv("VB_SPECTRE_BIN", "").strip()
+    )
+    probe = spectre_probe_script(spectre_bin)
 
-        spectre_bin = (
-            os.getenv(f"VB_SPECTRE_BIN{suffix}", "").strip()
-            or os.getenv("VB_SPECTRE_BIN", "").strip()
-        )
-
-        if spectre_bin:
-            # Explicit binary path — skip auto-detection.
-            quoted = shlex.quote(spectre_bin)
-            check_cmd = f"{quoted} -V 2>&1 | head -1"
-            print("\n[spectre] probing...", flush=True)
-            result = runner.run_command(check_cmd, timeout=60)
-            stdout = result.stdout.strip()
-            version = None
-            for line in stdout.splitlines():
-                if line.strip().startswith("@(#)$CDS:"):
-                    version = line.strip()
-                    break
-            print("[spectre] OK")
-            print(f"  path    : {spectre_bin}")
-            if version:
-                print(f"  version : {version}")
-            return
-
-        # Two detection strategies, fused into a single SSH handshake:
-        #
-        #   (A) fast path: spectre already on PATH (bash-shell login,
-        #       or ssh server configured with Cadence env baked in)
-        #   (B) slow path: source VB_CADENCE_CSHRC inside csh, re-check
-        #
-        # Older revisions issued these as two separate SSH calls. On
-        # congested jump hosts / Windows without ControlMaster, each
-        # SSH is a fresh TCP + sshd fork, doubling the risk of banner-
-        # exchange timeouts that manifested as spurious "NOT FOUND".
-        # Bash parses ``A || B | C`` as ``A || (B | C)`` so the
-        # ``head -5`` only applies to the csh fallback — same semantics
-        # as before, one round-trip instead of two.
-        cadence_cshrc = (
-            os.getenv(f"VB_CADENCE_CSHRC{suffix}", "").strip()
-            or os.getenv("VB_CADENCE_CSHRC", "").strip()
-        )
-        fast = "which spectre 2>/dev/null && spectre -V 2>&1 | head -1"
-        if cadence_cshrc:
-            # Keep csh script out of bash's view — ``!`` / backticks /
-            # ``$?VAR`` must reach csh verbatim.
-            #
-            # Seed HOSTNAME/LD_LIBRARY_PATH with non-empty placeholders:
-            # some site cshrc files do ``setenv LD_LIBRARY_PATH
-            # ${MMSIM_HOME}/tools/lib:$LD_LIBRARY_PATH`` and csh aborts
-            # partway through when ``$LD_LIBRARY_PATH`` is undefined —
-            # leaving PATH unpatched so ``which spectre`` returns
-            # nothing.  An empty string (``""``) was found insufficient
-            # in practice; ``blank`` is a harmless throwaway that the
-            # subsequent concat safely overwrites.
-            csh_script = (
-                'setenv HOSTNAME `hostname`; '
-                'setenv LD_LIBRARY_PATH blank; '
-                f'source {cadence_cshrc}; '
-                'which spectre; '
-                'spectre -V'
-            )
-            slow = f"csh -f -c {shlex.quote(csh_script)} 2>&1 | head -5"
-            combined = f"{{ {fast}; }} || {{ {slow}; }}"
-        else:
-            combined = fast
-        check_cmd = f"bash -l -c {shlex.quote(combined)}"
-        print("\n[spectre] probing...", flush=True)
-        result = runner.run_command(check_cmd, timeout=60)
-        stdout = result.stdout.strip()
-
-        spectre_path = None
-        version = None
-        for line in stdout.splitlines():
-            line = line.strip()
-            if line.startswith("@(#)$CDS:"):
-                version = line
-            elif "/" in line and "spectre" in line.lower():
-                spectre_path = line
-
+    def report(spectre_path: str | None, version: str | None) -> None:
         if spectre_path:
             print("[spectre] OK")
             print(f"  path    : {spectre_path}")
             if version:
                 print(f"  version : {version}")
+            else:
+                print("  version : not reported by -V")
+        elif spectre_bin:
+            print(f"[spectre] NOT FOUND: VB_SPECTRE_BIN={spectre_bin} does not name an executable")
         else:
             print("[spectre] NOT FOUND")
+            print("  Set VB_SPECTRE_BIN to the spectre command (a site wrapper with arguments")
+            print("  works), or VB_CADENCE_CSHRC to a script that sets up the Cadence environment.")
+
+    print("\n[spectre] probing...", flush=True)
+    if is_local:
+        try:
+            if environment.script:
+                result = subprocess.run(
+                    ["sh", "-c", environment.wrap(probe)],
+                    capture_output=True, text=True, timeout=30,
+                )
+                if result.returncode != 0 and result.stderr.strip():
+                    print(f"[spectre] environment/probe error: {result.stderr.strip()}")
+                    return
+                report(*parse_spectre_probe(result.stdout))
+            else:
+                report(*probe_spectre_locally(spectre_bin))
+        except Exception as e:
+            print(f"[spectre] error: {e}")
+        return
+
+    # Remote mode — one SSH command; the selector is sourced before the probe.
+    ssh = None
+    try:
+        ssh = SSHClient.from_env(keep_remote_files=True, profile=profile)
+        runner = ssh.spectre_runner
+        if runner is None:
+            print("[spectre] local mode (no SSH runner)")
+            return
+        runner._verbose = False
+        result = runner.run_command(environment.wrap(probe), timeout=60)
+        if result.returncode != 0 and result.stderr.strip():
+            print(f"[spectre] environment/probe error: {result.stderr.strip()}")
+            return
+        report(*parse_spectre_probe(result.stdout))
     except Exception as e:
         print(f"[spectre] error: {e}")
     finally:
@@ -1571,9 +1777,9 @@ def _for_each_profile(fn: Callable[[], int]) -> int:
     return 0 if any_ok else 1
 
 
-def cli_status() -> int:
+def cli_status(selected_port: int | None = None, *, inspect_state: bool = False) -> int:
     _load_cli_env()
-    if _CLI_JSON_ENVELOPE[0]:
+    if _CLI_JSON_ENVELOPE[0] and not inspect_state:
         from virtuoso_bridge.transport.tunnel import SSHClient
         profile = _get_cli_profile()
         from virtuoso_bridge.daemon_auth import project_profile
@@ -1584,7 +1790,44 @@ def cli_status() -> int:
             report.update(staged_files_verified=valid, staged_files_reason=reason)
         print(json.dumps(report))
         return 0
-    return _for_each_profile(_print_status)
+    if inspect_state:
+        from virtuoso_bridge.transport.tunnel import SSHClient
+        print(json.dumps(SSHClient.inspect_states(_get_cli_profile()), indent=2))
+        return 0
+    return _for_each_profile(lambda: _print_status(selected_port))
+
+
+# -- doctor -----------------------------------------------------------------
+
+def cli_doctor(*, json_output: bool = False) -> int:
+    """Run the read-only setup checks; exit 1 when any check FAILs."""
+    import json
+
+    from virtuoso_bridge import doctor
+
+    env_path, env_error = None, ""
+    try:
+        env_path = load_vb_env()
+    except FileNotFoundError as exc:
+        env_error = str(exc)
+    profile = _get_cli_profile()
+    ctx = doctor.DoctorContext(profile, env_path=env_path, env_error=env_error)
+    if not json_output:
+        label = f" [{profile}]" if profile else ""
+        print(f"virtuoso-bridge doctor{label}: read-only, changes nothing", flush=True)
+    try:
+        results = doctor.run_checks(
+            ctx,
+            on_result=None if json_output else (
+                lambda result: print(doctor.format_result(result), flush=True)),
+        )
+    finally:
+        ctx.close()
+    if json_output:
+        print(json.dumps([result.to_dict() for result in results], indent=2, ensure_ascii=False))
+    else:
+        print(doctor.format_summary(results))
+    return doctor.exit_code(results)
 
 
 def cli_request_status(
@@ -1986,12 +2229,6 @@ def cli_request_await(
 def cli_license() -> int:
     _load_cli_env()
     profile = _get_cli_profile()
-    suffix = f"_{profile}" if profile else ""
-    cadence_cshrc = os.getenv(f"VB_CADENCE_CSHRC{suffix}", "").strip() or os.getenv("VB_CADENCE_CSHRC", "").strip()
-    if not cadence_cshrc:
-        print("VB_CADENCE_CSHRC is not set.")
-        return 1
-
     from virtuoso_bridge.transport.tunnel import SSHClient
     if not SSHClient.is_running(profile):
         hint = f"Run `virtuoso-bridge start -p {profile}` first." if profile else "Run `virtuoso-bridge start` first."
@@ -2020,7 +2257,7 @@ def cli_license() -> int:
 
         info = sim.check_license()
 
-        print(f"[spectre] {info.get('spectre_path', 'NOT FOUND')}")
+        print(f"[spectre] {info.get('spectre_path') or 'NOT FOUND'}")
         if info.get("version"):
             print(f"  version: {info['version']}")
         licenses = info.get("licenses", [])
@@ -2110,7 +2347,6 @@ def cli_load(*, file: str, timeout: float = 60, quiet: bool = False,
         return 2
 
     _load_cli_env()
-    client = _vb_pkg.VirtuosoClient.from_env(profile=_get_cli_profile())
     options = {}
     if expected_sha256 is not None:
         options["expected_sha256"] = expected_sha256
@@ -2131,7 +2367,11 @@ def cli_load(*, file: str, timeout: float = 60, quiet: bool = False,
         options.update(target={"lib": lib, "cell": cell, "view": view}, save=save, require_window=require_window)
     elif save or require_window:
         raise ValueError("--save and --require-window require --lib and --cell")
-    result = client.load_il(p, timeout=timeout, **options)
+    client = _vb_pkg.VirtuosoClient.from_env(profile=_get_cli_profile(), timeout=timeout)
+    try:
+        result = client.load_il(p, timeout=timeout, **options)
+    finally:
+        _close_quietly(client)
 
     if not quiet:
         # Stable contract: dump the VirtuosoResult exactly as the model
@@ -2220,8 +2460,8 @@ def cli_eval(*, skill: str | None, stdin: bool, timeout: float = 60,
 
     # Wrap in progn(...) on its own lines so that:
     #   * multi-statement inputs (`printf(...) "ret"`) work without the
-    #     user adding progn themselves -- the daemon's single-line path
-    #     does `let(((__vb_r <code>)) ...)` which only takes one form;
+    #     user adding progn themselves, also against daemons started by
+    #     older releases, whose single-line path takes only one form;
     #   * trailing `; comment` doesn't swallow the closing paren --
     #     the wrapping newline before `)` terminates the line comment;
     #   * embedded newlines (heredoc / multi-line input) flow through
@@ -2245,12 +2485,15 @@ def cli_eval(*, skill: str | None, stdin: bool, timeout: float = 60,
             raise ValueError("CIW probe only supports the fixed read-only expression")
         result = _probe_ciw_once(_get_cli_profile(), timeout)
     else:
-        client = _vb_pkg.VirtuosoClient.from_env(profile=_get_cli_profile())
-        result = client.execute_skill(
+        client = _vb_pkg.VirtuosoClient.from_env(profile=_get_cli_profile(), timeout=timeout)
+        try:
+            result = client.execute_skill(
             wrapped,
             timeout=timeout,
             operation_class=operation_class,
         )
+        finally:
+            _close_quietly(client)
 
     if not quiet:
         print(json.dumps(
@@ -2304,8 +2547,10 @@ def cli_dismiss_dialog(*, legacy_bulk: bool = False) -> int:
     _load_cli_env()
     from virtuoso_bridge.virtuoso import x11
     runner, user = _make_ssh_runner()
-
-    dialogs = x11.dismiss_dialogs(runner, user, profile=_get_cli_profile(), allow_legacy_bulk=True)
+    try:
+        dialogs = x11.dismiss_dialogs(runner, user, profile=_get_cli_profile(), allow_legacy_bulk=True)
+    finally:
+        _close_quietly(runner)
     if _CLI_JSON_ENVELOPE[0]:
         print(json.dumps(dialogs, ensure_ascii=False))
         return 1 if any("error" in d or d.get("still_mapped") for d in dialogs) else 0
@@ -2323,20 +2568,106 @@ def cli_dismiss_dialog(*, legacy_bulk: bool = False) -> int:
     return 1 if any("error" in d or d.get("still_mapped") for d in dialogs) else 0
 
 
+def _connected_virtuoso_pid(timeout: float) -> int:
+    """PID of the CIW behind the running tunnel, from its signed handshake.
+
+    Sends no SKILL, provisions no daemon tokens, and starts nothing: without
+    a running tunnel it refuses.
+    """
+    import virtuoso_bridge as _vb_pkg
+    from virtuoso_bridge import daemon_auth
+    from virtuoso_bridge.transport.tunnel import SSHClient
+
+    profile = _get_cli_profile()
+    if not SSHClient.is_running(profile):
+        raise RuntimeError("no running bridge tunnel identifies the CIW; pass --pid PID")
+    state = SSHClient.read_state(profile)
+    if not state or "port" not in state:
+        raise RuntimeError("Tunnel state file is missing or invalid.")
+    port = int(state["port"])
+    deadline = time.monotonic() + timeout
+    ssh = SSHClient.from_env(keep_remote_files=True, profile=profile)
+    client = None
+    try:
+        token: str | None = None
+        from_cache = False
+        if not getattr(ssh, "_discover_instances", False) and getattr(ssh, "ssh_runner", None) is not None:
+            cache = ssh.remote_cache_path()
+            cached = daemon_auth.read_remote_cache(cache).get("token") if cache else None
+            if isinstance(cached, str) and daemon_auth.is_valid_token(cached):
+                token = cached.lower()
+                from_cache = True
+        if token is None:
+            token = ssh.read_daemon_token()
+        if not token:
+            raise RuntimeError("no readable bridge daemon token; pass --pid PID or run start")
+        client = _vb_pkg.VirtuosoClient(
+            host="127.0.0.1",
+            port=port,
+            timeout=max(1, int(timeout)),
+            tunnel=ssh,
+            log_to_ciw=False,
+            daemon_token=token,
+        )
+        use_current = getattr(client, "use_current_selection", None)
+        if callable(use_current):
+            use_current()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("bridge handshake timed out")
+        try:
+            return client.dialogs.connected_pid(timeout=remaining)
+        except daemon_auth.DaemonAuthError:
+            if not from_cache:
+                raise
+            fresh = ssh.read_daemon_token()
+            if not fresh or fresh == token:
+                raise
+            client.daemon_token = fresh
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("bridge handshake timed out")
+            return client.dialogs.connected_pid(timeout=remaining)
+    finally:
+        if client is not None and callable(getattr(client, "close", None)):
+            client.close()
+        else:
+            _close_quietly(ssh)
+
+
 def cli_inspect_dialogs(
-    *, pid: int, display: str | None = None, ciw_window: str | None = None,
+    *, pid: int | None = None, display: str | None = None, ciw_window: str | None = None,
     timeout: float = 15, json_output: bool = False,
 ) -> int:
-    """Read one explicit GUI process; never construct a SKILL client."""
+    """Read one GUI process; never send SKILL.
+
+    Without *pid*, the CIW is the one the running tunnel's daemon proves in
+    its authenticated handshake (still no SKILL).
+    """
     import json
     from virtuoso_bridge.virtuoso import x11
     from virtuoso_bridge.virtuoso.dialogs import DialogInspection, DialogTarget, parse_inspection
 
+    if pid is None:
+        started = time.monotonic()
+        try:
+            load_vb_env()
+            pid = _connected_virtuoso_pid(timeout)
+        except (Exception, SystemExit) as exc:
+            message = f"Cannot identify the CIW from the bridge handshake: {exc}"
+            if json_output:
+                print(json.dumps({"status": "indeterminate", "target": None, "dialogs": [],
+                                  "diagnostics": [message]}, indent=2, ensure_ascii=False))
+            else:
+                print(message, file=sys.stderr)
+            return 1
+        timeout = max(1.0, timeout - (time.monotonic() - started))
     try:
         target = DialogTarget(pid=pid, display=display, ciw_window=ciw_window)
     except ValueError as exc:
         print(f"Invalid inspection target: {exc}", file=sys.stderr)
         return 1
+    runner = None
     try:
         load_vb_env()
         runner, user = _make_ssh_runner()
@@ -2347,6 +2678,8 @@ def cli_inspect_dialogs(
         report = parse_inspection(payload, target)
     except (Exception, SystemExit) as exc:
         report = DialogInspection(status="indeterminate", target=target, diagnostics=[str(exc)])
+    finally:
+        _close_quietly(runner)
     if json_output:
         print(json.dumps(report.model_dump(), indent=2, ensure_ascii=False))
     else:
@@ -2368,13 +2701,15 @@ def cli_list_windows(*, json_output: bool = False, top_level: bool = False) -> i
         _load_cli_env()
     from virtuoso_bridge.virtuoso import x11
     runner, user = _make_ssh_runner()
-
-    windows = x11.list_windows(
-        runner,
-        user,
-        profile=_get_cli_profile(),
-        top_level=top_level,
-    )
+    try:
+        windows = x11.list_windows(
+            runner,
+            user,
+            profile=_get_cli_profile(),
+            top_level=top_level,
+        )
+    finally:
+        _close_quietly(runner)
     if json_output:
         print(json.dumps(windows, indent=2, ensure_ascii=False, default=str))
         return 0
@@ -2393,22 +2728,88 @@ def cli_list_windows(*, json_output: bool = False, top_level: bool = False) -> i
     return 0
 
 
+def cli_gui(*, action: str, window: str | None = None, at: str | None = None,
+            text: str | None = None, keys: list[str] | None = None,
+            geometry: str | None = None, count: int = 1, output: str | None = None,
+            region: str | None = None, scale: float | None = None,
+            shot: str | None = None, display: str | None = None) -> int:
+    """Last-resort X11 form driving; see skills/virtuoso/references/gui-fallback.md."""
+    import json
+    _load_cli_env()
+    from virtuoso_bridge.virtuoso.x11_gui import GuiActionError, X11Gui, window_dict
+
+    def ints(value: str, n: int, name: str) -> list[int]:
+        parts = [int(v) for v in value.replace("x", ",").replace("+", ",").split(",") if v != ""]
+        if len(parts) != n:
+            raise GuiActionError(f"{name} needs {n} integers, got {value!r}")
+        return parts
+
+    runner, user = _make_ssh_runner()
+    try:
+        gui = X11Gui(runner, user, display=display, profile=_get_cli_profile())
+        if action == "windows":
+            missing = gui.missing_tools()
+            if missing:
+                print(f"Missing on GUI host: {', '.join(missing)}", file=sys.stderr)
+            print(json.dumps([window_dict(w) for w in gui.windows(window)],
+                             indent=2, ensure_ascii=False))
+            return 0
+        if action == "shot":
+            path = gui.screenshot(output or ".", title=window,
+                                  region=tuple(ints(region, 4, "--region")) if region else None,
+                                  scale=scale)
+            print(path)
+            return 0
+        if not window:
+            raise GuiActionError(f"{action} needs --window TITLE_REGEX")
+        if action == "pin":
+            record = window_dict(gui.pin(window, *ints(geometry or "", 4, "--geometry")))
+        elif action == "click":
+            x, y = ints(at or "", 2, "--at")
+            record = gui.click(window, x, y, count=count)
+        elif action == "type":
+            x, y = ints(at or "", 2, "--at")
+            if text is None:
+                raise GuiActionError("type needs --text")
+            record = gui.set_text(window, x, y, text)
+        elif action == "key":
+            record = gui.key(window, *(keys or []))
+        else:
+            raise GuiActionError(f"unknown gui action {action!r}")
+        if shot:
+            record["screenshot"] = str(gui.screenshot(shot, title=window))
+        print(json.dumps(record, ensure_ascii=False))
+        return 0
+    except GuiActionError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        _close_quietly(runner)
+
+
 def cli_dismiss_window(
     *, window_id: str, action: str = "enter", display: str | None = None,
+    pid: int | None = None,
 ) -> int:
     """Dismiss one explicit X11 window id via XTest."""
+    if pid is not None and pid <= 0:
+        print("Error: --pid requires a positive integer")
+        return 2
     _load_cli_env()
     from virtuoso_bridge.virtuoso import x11
     runner, user = _make_ssh_runner()
-
-    results = x11.dismiss_window(
-        runner,
-        user,
-        window_id,
-        action=action,
-        display=display,
-        profile=_get_cli_profile(),
-    )
+    try:
+        results = x11.dismiss_window(
+            runner,
+            user,
+            window_id,
+            action=action,
+            display=display,
+            profile=_get_cli_profile(),
+            pid=pid,
+        )
+    finally:
+        _close_quietly(runner)
     if _CLI_JSON_ENVELOPE[0]:
         print(json.dumps(results, ensure_ascii=False))
         return 0 if results and not any("error" in r or r.get("still_mapped") for r in results) else 1
@@ -2420,11 +2821,20 @@ def cli_dismiss_window(
         if "error" in result:
             ok = False
             print(f"  Error: {result['error']}")
-        else:
+        elif (result.get("status") == "closed" and result.get("closure_confirmed") is True
+              and result.get("still_mapped") is False):
             print(
                 f"  Dismissed: {result.get('dismissed', window_id)} "
                 f"action={result.get('action', action)}"
             )
+        else:
+            ok = False
+            print(f"  Requested: {result.get('window_id', window_id)} "
+                  f"action={result.get('action', action)}; closure unverified")
+            if result.get("still_mapped") is True:
+                print("  Target remains mapped. Do not repeat input automatically; reconcile the original request.")
+            if result.get("verification_error"):
+                print(f"  Verification: {result['verification_error']}")
     return 0 if ok else 1
 
 
@@ -2501,17 +2911,28 @@ def cli_bootstrap(*, window_id: str, timeout: int = 12) -> int:
     setup_path = str((state or {}).get("bootstrap_path") or (state or {}).get("compat_setup_path")
                      or (state or {}).get("setup_path") or "")
     if not setup_path:
-        print("No generated setup file is recorded. Run `virtuoso-bridge start` first.")
-        return 1
+        resolver = SSHClient.from_env(keep_remote_files=True, profile=profile)
+        try:
+            setup_path = resolver.existing_setup_path() or ""
+        finally:
+            resolver.close()
+        if not setup_path:
+            print("No existing bootstrap found. Set VB_DAEMON_SETUP to the installed shared setup, "
+                  "or prepare a private setup with start when no instance is registered; "
+                  "then load it in the intended CIW.")
+            return 1
 
     runner, user = _make_ssh_runner()
-    results = x11.bootstrap_ciw(
-        runner,
-        user,
-        window_id,
-        setup_path,
-        profile=profile,
-    )
+    try:
+        results = x11.bootstrap_ciw(
+            runner,
+            user,
+            window_id,
+            setup_path,
+            profile=profile,
+        )
+    finally:
+        _close_quietly(runner)
     if not results:
         print("No bootstrap result returned.")
         return 1
@@ -2527,12 +2948,34 @@ def cli_bootstrap(*, window_id: str, timeout: int = 12) -> int:
 
     bridge = SSHClient.from_env(keep_remote_files=True, profile=profile)
     try:
+        if getattr(bridge, "_discover_instances", False):
+            deadline = time.monotonic() + max(timeout, 0)
+            while True:
+                rows = bridge.list_instances()
+                # X11 selected and verified this exact CIW; never authenticate a
+                # different unique session as proof that injection succeeded.
+                pid = result.get("pid") or result.get("virtuoso_pid")
+                if pid is None:
+                    print("Bootstrap input sent; CIW PID was not returned, so completion is unverified. "
+                          "Use sessions and select the intended instance. Do not repeat input automatically.")
+                    return 1
+                rows = [row for row in rows if row["pid"] == pid]
+                selected = bridge.select_record(rows)
+                if selected:
+                    bridge.connect_instance(selected, max(1, int(deadline - time.monotonic())), setup_path=setup_path)
+                    print("[daemon] OK - bootstrap completed; exact instance authenticated.")
+                    return 0
+                if time.monotonic() >= deadline:
+                    print("Bootstrap input sent; no matching record yet. Completion is unverified.")
+                    return 1
+                time.sleep(0.25)
         port = int((state or {}).get("port") or bridge.port)
         daemon_token = bridge.ensure_daemon_token()
         deadline = time.monotonic() + max(timeout, 0)
         probe_timeout = max(1, min(5, timeout or 1))
         identity: dict[str, str] = {}
         while True:
+            client = None
             try:
                 client = VirtuosoClient(host="127.0.0.1", port=port, timeout=probe_timeout, auth_token=bridge.auth_token, daemon_token=daemon_token, profile=profile)
                 if client.test_connection(timeout=probe_timeout):
@@ -2540,6 +2983,8 @@ def cli_bootstrap(*, window_id: str, timeout: int = 12) -> int:
                     return 0
             except Exception:
                 pass
+            finally:
+                _close_quietly(client)
             try:
                 identity = bridge.read_daemon_identity()
             except Exception:
@@ -2602,6 +3047,96 @@ _EXPORT_VISIO_OPTS: dict = {
 }
 
 
+def _docs_client():
+    """Client for documentation commands, which only use SSH to the docs host.
+
+    ``VirtuosoClient.from_env()`` also asks a running daemon to prove its
+    owner through the CIW, so documentation lookups failed whenever the CIW
+    was busy or blocked by a dialog. A running daemon is consulted only as a
+    fallback, when SSH discovery finds no documentation at all.
+    """
+    from virtuoso_bridge import VirtuosoClient
+    from virtuoso_bridge.profile import resolve_profile
+    from virtuoso_bridge.transport.tunnel import SSHClient
+
+    profile = resolve_profile(_get_cli_profile())
+    ssh = SSHClient.from_env(keep_remote_files=True, profile=profile)
+    client = VirtuosoClient(host="127.0.0.1", port=ssh.port, tunnel=ssh)
+    # Consulted only when SSH discovery finds no documentation.
+    client._install_root_probe = lambda: _running_daemon_install_root(profile)
+    return client
+
+
+def _running_daemon_install_root(profile: str | None) -> str | None:
+    """Install root reported by an already running bridge daemon, or None.
+
+    Documentation fallback for sites whose non-interactive shells cannot find
+    Virtuoso (tools only behind site wrapper commands). Only an existing
+    tunnel is reused, through the normal authenticated and identity-checked
+    client; nothing is started, restarted or deployed. Any failure (no
+    tunnel, busy or blocked CIW, failed checks) means "no fallback".
+    """
+    from virtuoso_bridge import VirtuosoClient
+    from virtuoso_bridge.transport.tunnel import SSHClient
+    from virtuoso_bridge.virtuoso.basic.bridge import _INSTALL_ROOT_QUERY_TIMEOUT
+
+    client = None
+    try:
+        if not SSHClient.is_running(profile):
+            return None
+        client = VirtuosoClient.from_env(
+            profile=profile,
+            timeout=int(_INSTALL_ROOT_QUERY_TIMEOUT),
+            log_to_ciw=False,
+        )
+        return client._query_install_root()
+    except Exception:  # noqa: BLE001 - a fallback must not fail the lookup
+        return None
+    finally:
+        if client is not None:
+            client.close()
+
+
+def _docs_host_label(client) -> str:
+    """Name of the host whose Cadence documentation a docs client reads."""
+    try:
+        host = client._skill_finder_cache_host()
+    except Exception:  # noqa: BLE001 - only used in a message
+        return "the documentation host"
+    return "this machine" if host == "local" else str(host)
+
+
+def _print_docs_not_found(message: str, *, doc_root_option: bool = False) -> None:
+    """Explain that no Cadence documentation was located, and how to fix it."""
+    try:
+        from virtuoso_bridge.profile import resolve_profile
+
+        profile = resolve_profile(_get_cli_profile())
+    except Exception:  # noqa: BLE001
+        profile = None
+    suffix = f"_{profile}" if profile else ""
+    searched = (
+        "`virtuoso` on PATH and CADENCE_DOC_ROOT/CDS_INST_DIR/CDSHOME"
+        if doc_root_option
+        else "`virtuoso` on PATH"
+    )
+    lines = [
+        f"Error: {message}",
+        f"  Looked for {searched} in a non-interactive shell on the documentation "
+        "host, then asked an already running bridge daemon (if any) for "
+        "cdsGetInstPath().",
+        f"  Fix: set VB_CADENCE_CSHRC{suffix} to a script that exports the Cadence "
+        f"environment (with VB_CADENCE_ENV_SHELL{suffix}=sh for a POSIX sh script), "
+        "or start the bridge and load it in Virtuoso.",
+    ]
+    if doc_root_option:
+        lines.append(
+            "  --doc-root takes directories on this machine (a local install or "
+            "synced copy), not paths on the remote host."
+        )
+    print("\n".join(lines), file=sys.stderr)
+
+
 def cli_find(*, query: str | None, mode: str, limit: int, include_desc: bool, json_output: bool) -> int:
     """Search SKILL API documentation from Cadence .fnd files.
 
@@ -2612,20 +3147,23 @@ def cli_find(*, query: str | None, mode: str, limit: int, include_desc: bool, js
     import sys
 
     _load_cli_env()
-    from virtuoso_bridge import VirtuosoClient
-    from virtuoso_bridge.virtuoso.skill_finder import SKILLFinder
-
-    client = VirtuosoClient.from_env(profile=_get_cli_profile())
+    from virtuoso_bridge.virtuoso.skill_finder import SKILLFinder, SKILLFinderNotFoundError
 
     if not query:
         print("Error: query argument required for 'skill-find'", file=sys.stderr)
         return 1
 
-    results = client.find_skill(query or "", mode=mode, limit=limit, include_desc=include_desc)
-
-    if not query:
-        print("Error: query argument required for 'skill-find'", file=sys.stderr)
-        return 1
+    client = _docs_client()
+    try:
+        try:
+            results = client.find_skill(
+                query, mode=mode, limit=limit, include_desc=include_desc, missing_ok=False,
+            )
+        except SKILLFinderNotFoundError as exc:
+            _print_docs_not_found(f"{exc}; cannot search for {query!r}.")
+            return 1
+    finally:
+        _close_quietly(client)
 
     if json_output:
         print(_json.dumps(results, indent=2, ensure_ascii=False))
@@ -2642,11 +3180,18 @@ def cli_skill_info(*, func_name: str, json_output: bool) -> int:
     """Get More Info documentation for a specific SKILL function."""
     import json as _json
 
-    _load_cli_env()
-    from virtuoso_bridge import VirtuosoClient
+    from virtuoso_bridge.virtuoso.skill_finder import SKILLFinderNotFoundError
 
-    client = VirtuosoClient.from_env(profile=_get_cli_profile())
-    result = client.get_skill_more_info(func_name)
+    _load_cli_env()
+    client = _docs_client()
+    try:
+        try:
+            result = client.get_skill_more_info(func_name, missing_ok=False)
+        except SKILLFinderNotFoundError as exc:
+            _print_docs_not_found(f"{exc}; cannot look up {func_name!r}.")
+            return 1
+    finally:
+        _close_quietly(client)
 
     if json_output:
         print(_json.dumps(result, indent=2, ensure_ascii=False))
@@ -2660,6 +3205,18 @@ def cli_skill_info(*, func_name: str, json_output: bool) -> int:
         print()
         print(result["plain_text"])
     return 0
+
+
+_DOC_ROOT_HELP = (
+    "Cadence doc directory on this machine (a local install or synced copy); "
+    "may be repeated. Remote paths are not accepted: omit it to discover the "
+    "docs on the remote host"
+)
+_MISSING_LOCAL_DOC_ROOTS = (
+    "Error: no --doc-root directory exists on this machine. --doc-root takes "
+    "local directories (a local install or synced copy); omit it to discover "
+    "the docs on the remote host through the active profile."
+)
 
 
 def cli_doc_search(
@@ -2679,75 +3236,75 @@ def cli_doc_search(
     from virtuoso_bridge.runtime_paths import cache_dir as runtime_cache_dir
     from virtuoso_bridge.virtuoso.docs_search import resolve_doc_roots, search_docs
 
-    if doc_roots:
-        roots = resolve_doc_roots(doc_roots)
-        payload: dict[str, object]
-        if list_roots:
-            payload = {"ok": True, "doc_roots": [str(root) for root in roots], "results": []}
-        else:
-            if not query:
-                print("Error: query argument required for 'doc-search'", file=sys.stderr)
-                return 1
-            if not roots:
-                print("Error: no existing Cadence doc roots found for --doc-root.", file=sys.stderr)
-                return 1
-            local_cache_root = (
-                Path(cache_dir).expanduser() if cache_dir else runtime_cache_dir("docs_search") / "local"
-            )
-            payload = {
-                "ok": True,
-                "query": query,
-                "doc_roots": [str(root) for root in roots],
-                "results": search_docs(
-                    query,
-                    roots,
-                    cache_root=local_cache_root,
-                    limit=max(limit, 0),
-                    rebuild=rebuild_index,
-                ),
-            }
-    else:
-        _load_cli_env()
-        from virtuoso_bridge import VirtuosoClient
-
-        client = VirtuosoClient.from_env(profile=_get_cli_profile())
-        if list_roots:
-            client_payload = client.search_docs("", limit=0, rebuild_index=rebuild_index)
-            payload = {
-                "ok": True,
-                "doc_roots": client_payload.get("doc_roots", []),
-                "results": [],
-            }
-        else:
-            if not query:
-                print("Error: query argument required for 'doc-search'", file=sys.stderr)
-                return 1
-            client_payload = client.search_docs(
-                query,
-                limit=max(limit, 0),
-                rebuild_index=rebuild_index,
-                cache_dir=cache_dir,
-            )
-            payload = {
-                "ok": True,
-                "query": query,
-                "doc_roots": client_payload.get("doc_roots", []),
-                "results": client_payload.get("results", []),
-            }
-
-    if not payload.get("doc_roots") and not list_roots:
+    client = None
+    try:
         if doc_roots:
-            print(
-                "Error: no existing Cadence doc roots found for --doc-root.",
-                file=sys.stderr,
-            )
+            roots = resolve_doc_roots(doc_roots)
+            payload: dict[str, object]
+            if list_roots:
+                payload = {"ok": True, "doc_roots": [str(root) for root in roots], "results": []}
+            else:
+                if not query:
+                    print("Error: query argument required for 'doc-search'", file=sys.stderr)
+                    return 1
+                if not roots:
+                    print(_MISSING_LOCAL_DOC_ROOTS, file=sys.stderr)
+                    return 1
+                local_cache_root = (
+                    Path(cache_dir).expanduser() if cache_dir else runtime_cache_dir("docs_search") / "local"
+                )
+                payload = {
+                    "ok": True,
+                    "query": query,
+                    "doc_roots": [str(root) for root in roots],
+                    "results": search_docs(
+                        query,
+                        roots,
+                        cache_root=local_cache_root,
+                        limit=max(limit, 0),
+                        rebuild=rebuild_index,
+                        progress=_progress_to_stderr,
+                    ),
+                }
         else:
-            print(
-                "Error: no Cadence doc roots found. Pass --doc-root or configure "
-                "a Virtuoso Bridge profile with access to the Cadence installation.",
-                file=sys.stderr,
-            )
-        return 1
+            _load_cli_env()
+            client = _docs_client()
+            if list_roots:
+                client_payload = client.search_docs("", limit=0, rebuild_index=rebuild_index)
+                payload = {
+                    "ok": True,
+                    "doc_roots": client_payload.get("doc_roots", []),
+                    "results": [],
+                }
+            else:
+                if not query:
+                    print("Error: query argument required for 'doc-search'", file=sys.stderr)
+                    return 1
+                client_payload = client.search_docs(
+                    query,
+                    limit=max(limit, 0),
+                    rebuild_index=rebuild_index,
+                    cache_dir=cache_dir,
+                    progress=_progress_to_stderr,
+                )
+                payload = {
+                    "ok": True,
+                    "query": query,
+                    "doc_roots": client_payload.get("doc_roots", []),
+                    "results": client_payload.get("results", []),
+                }
+
+        if not payload.get("doc_roots") and not list_roots:
+            if doc_roots:
+                print(_MISSING_LOCAL_DOC_ROOTS, file=sys.stderr)
+            else:
+                _print_docs_not_found(
+                    f"no Cadence documentation found on {_docs_host_label(client)}.",
+                    doc_root_option=True,
+                )
+            return 1
+    finally:
+        _close_quietly(client)
 
     if json_output:
         print(_json.dumps(payload, indent=2, ensure_ascii=False))
@@ -2790,24 +3347,21 @@ def cli_doc_info(
             "doc_roots": doc_root_info_local(roots),
         }
         if not payload["doc_roots"]:
-            print(
-                "Error: no existing Cadence doc roots found for --doc-root.",
-                file=sys.stderr,
-            )
+            print(_MISSING_LOCAL_DOC_ROOTS, file=sys.stderr)
             return 1
     else:
         _load_cli_env()
-        from virtuoso_bridge import VirtuosoClient
-
-        client = VirtuosoClient.from_env(profile=_get_cli_profile())
-        payload = client.doc_info()
-        if not payload.get("doc_roots"):
-            print(
-                "Error: no Cadence doc roots found. Pass --doc-root or configure "
-                "a Virtuoso Bridge profile with access to the Cadence installation.",
-                file=sys.stderr,
-            )
-            return 1
+        client = _docs_client()
+        try:
+            payload = client.doc_info()
+            if not payload.get("doc_roots"):
+                _print_docs_not_found(
+                    f"no Cadence documentation found on {_docs_host_label(client)}.",
+                    doc_root_option=True,
+                )
+                return 1
+        finally:
+            _close_quietly(client)
 
     if json_output:
         print(_json.dumps(payload, indent=2, ensure_ascii=False))
@@ -2868,39 +3422,43 @@ def cli_windows() -> int:
         _parse_skill_str_list,
     )
 
-    client = VirtuosoClient.from_env(profile=_get_cli_profile())
-    windows = client.list_windows()
-    if _CLI_JSON_ENVELOPE[0]:
-        print(json.dumps(windows, ensure_ascii=False, default=str))
-        return 0
-    if not windows:
-        print("No windows found.")
-        return 1
+    with VirtuosoClient.from_env(profile=_get_cli_profile()) as client:
+        windows = client.list_windows()
+        if _CLI_JSON_ENVELOPE[0]:
+            print(json.dumps(windows, ensure_ascii=False, default=str))
+            return 0
+        if not windows:
+            print("No windows found.")
+            return 1
 
-    # One SKILL call → focused window number + focused window's bound
-    # maestro session id (via davSession attribute) + all open sessions.
-    focused_num = ""
-    focused_session = ""
-    sessions: list[str] = []
-    try:
-        r = client.execute_skill(
-            "let((w) w = hiGetCurrentWindow() list("
-            "if(w sprintf(nil \"%d\" w~>windowNum) \"\")"
-            " if(w w->davSession \"\")"
-            " maeGetSessions()))"
-        )
-        out = (r.output or "").strip()
-        if out.startswith("(") and out.endswith(")"):
-            inner = out[1:-1].strip()
-            # First two tokens are quoted strings; the rest is the
-            # ``maeGetSessions()`` list literal.
-            m = re.match(r'\s*"([^"]*)"\s*"([^"]*)"\s*(.*)', inner, re.DOTALL)
-            if m:
-                focused_num = m.group(1).strip()
-                focused_session = m.group(2).strip()
-                sessions = _parse_skill_str_list(m.group(3).strip())
-    except Exception:
-        pass
+        # One SKILL call → focused window number + focused window's bound
+        # maestro session id (via davSession attribute) + all open sessions.
+        focused_num = ""
+        focused_session = ""
+        sessions: list[str] = []
+        try:
+            from virtuoso_bridge.models import ExecutionStatus
+
+            r = client.execute_skill(
+                "let((w) w = hiGetCurrentWindow() list("
+                'if(w && numberp(w~>windowNum) sprintf(nil "%d" w~>windowNum) "")'
+                ' if(w && stringp(w->davSession) w->davSession "")'
+                " if(isCallable('maeGetSessions) maeGetSessions() nil)))"
+            )
+            if getattr(r, "status", ExecutionStatus.SUCCESS) == ExecutionStatus.SUCCESS:
+                out = (r.output or "").strip()
+                if out.startswith("(") and out.endswith(")"):
+                    inner = out[1:-1].strip()
+                    # First token is a quoted window number; second is a quoted
+                    # session string (or nil on older replies); the rest is the
+                    # ``maeGetSessions()`` list literal.
+                    m = re.match(r'\s*"([^"]*)"\s*(?:"([^"]*)"|nil)\s*(.*)', inner, re.DOTALL)
+                    if m:
+                        focused_num = m.group(1).strip()
+                        focused_session = (m.group(2) or "").strip()
+                        sessions = _parse_skill_str_list(m.group(3).strip())
+        except Exception:
+            pass
 
     use_color = sys.stdout.isatty()
     BOLD = "\033[1m" if use_color else ""
@@ -2944,55 +3502,50 @@ def cli_snapshot() -> int:
     import sys
     from virtuoso_bridge import VirtuosoClient
     from virtuoso_bridge.virtuoso import snapshot as poly_snapshot
-    from virtuoso_bridge.virtuoso.snapshot import classify_window
+    from virtuoso_bridge.virtuoso.snapshot import _focused_window_title, classify_window
 
-    client = VirtuosoClient.from_env(profile=_get_cli_profile())
     opts = _SNAPSHOT_OPTS
+    with VirtuosoClient.from_env(profile=_get_cli_profile()) as client:
+        title = _focused_window_title(client)
+        kind = classify_window(title)
 
-    # Focused window title — decode SKILL octal escapes (e.g. \256 -> ®).
-    title = (client.execute_skill(
-        'let((cw) cw = hiGetCurrentWindow() if(cw hiGetWindowName(cw) ""))'
-    ).output or "").strip().strip('"')
-    title = re.sub(r'\\(\d{3})', lambda m: chr(int(m.group(1), 8)), title)
-    kind = classify_window(title)
+        # Mode 1: -o ROOT — full disk snapshot (maestro only for now).
+        if opts["output_root"] is not None:
+            if kind != "maestro":
+                print(f"[{kind}] {title}", file=sys.stderr)
+                print("-o ROOT only supports maestro for now.", file=sys.stderr)
+                return 1
+            result = client.maestro.snapshot(
+                output_root=opts["output_root"],
+                history=opts.get("history"),
+            )
+            hist = result.get("latest_history") or ""
+            if hist:
+                print(f"[snapshot] history: {hist}")
+            print(result.get("output_dir", ""))
+            return 0
 
-    # Mode 1: -o ROOT — full disk snapshot (maestro only for now).
-    if opts["output_root"] is not None:
-        if kind != "maestro":
-            print(f"[{kind}] {title}", file=sys.stderr)
-            print("-o ROOT only supports maestro for now.", file=sys.stderr)
+        # Mode 2: --json — full in-memory dict to stdout.
+        if opts["json"]:
+            result = poly_snapshot(client) if kind != "maestro" else poly_snapshot(client)
+            json.dump(result, sys.stdout, indent=2, ensure_ascii=False, default=str)
+            sys.stdout.write("\n")
+            return 0
+
+        # Mode 3 (default): brief stdout summary.
+        if kind == "unknown":
+            print(f"no Virtuoso window in focus  ({title or '(no title)'})", file=sys.stderr)
             return 1
-        result = client.maestro.snapshot(
-            output_root=opts["output_root"],
-            history=opts.get("history"),
-        )
-        hist = result.get("latest_history") or ""
-        if hist:
-            print(f"[snapshot] history: {hist}")
-        print(result.get("output_dir", ""))
-        return 0
+        if kind != "maestro":
+            # Other kinds: just identify, no commentary.
+            print(f"[{kind}] {title}")
+            return 0
 
-    # Mode 2: --json — full in-memory dict to stdout.
-    if opts["json"]:
-        result = poly_snapshot(client) if kind != "maestro" else poly_snapshot(client)
-        json.dump(result, sys.stdout, indent=2, ensure_ascii=False, default=str)
-        sys.stdout.write("\n")
+        # Maestro brief: just call snapshot() (no output_root) and render
+        # its sparse dict.  2 SKILL round-trips total, no scp.  ~150ms.
+        snap = client.maestro.snapshot()
+        _print_maestro_brief(snap)
         return 0
-
-    # Mode 3 (default): brief stdout summary.
-    if kind == "unknown":
-        print(f"no Virtuoso window in focus  ({title or '(no title)'})", file=sys.stderr)
-        return 1
-    if kind != "maestro":
-        # Other kinds: just identify, no commentary.
-        print(f"[{kind}] {title}")
-        return 0
-
-    # Maestro brief: just call snapshot() (no output_root) and render
-    # its sparse dict.  2 SKILL round-trips total, no scp.  ~150ms.
-    snap = client.maestro.snapshot()
-    _print_maestro_brief(snap)
-    return 0
 
 
 _BRIEF_INCLUDE_PREFIXES = (
@@ -3025,32 +3578,35 @@ def cli_export_visio() -> int:
 
     opts = _EXPORT_VISIO_OPTS
     client = VirtuosoClient.from_env(profile=_get_cli_profile())
-    lib = opts["lib"]
-    cell = opts["cell"]
-    if not lib or not cell:
-        lib, cell, _ = client.get_current_design()
-        if not lib or not cell:
-            print("Usage: virtuoso-bridge export-visio LIB CELL [-o output.vsdx]")
-            print("       or open a schematic in Virtuoso first.")
-            return 1
-
-    exclude_pins = [] if opts["include_body_pins"] else opts["exclude_pins"]
-    output = opts["output"] or f"{lib}_{cell}.vsdx"
     try:
-        model = export_schematic_to_visio(
-            client,
-            lib,
-            cell,
-            output_path=output,
-            stencil_path=opts["stencil"],
-            visible=not opts["hidden"],
-            scale=opts["scale"],
-            exclude_nets=opts["exclude_nets"],
-            exclude_pins=exclude_pins,
-        )
-    except RuntimeError as exc:
-        print(f"Error: {exc}")
-        return 1
+        lib = opts["lib"]
+        cell = opts["cell"]
+        if not lib or not cell:
+            lib, cell, _ = client.get_current_design()
+            if not lib or not cell:
+                print("Usage: virtuoso-bridge export-visio LIB CELL [-o output.vsdx]")
+                print("       or open a schematic in Virtuoso first.")
+                return 1
+
+        exclude_pins = [] if opts["include_body_pins"] else opts["exclude_pins"]
+        output = opts["output"] or f"{lib}_{cell}.vsdx"
+        try:
+            model = export_schematic_to_visio(
+                client,
+                lib,
+                cell,
+                output_path=output,
+                stencil_path=opts["stencil"],
+                visible=not opts["hidden"],
+                scale=opts["scale"],
+                exclude_nets=opts["exclude_nets"],
+                exclude_pins=exclude_pins,
+            )
+        except RuntimeError as exc:
+            print(f"Error: {exc}")
+            return 1
+    finally:
+        _close_quietly(client)
 
     print(
         f"Exported {lib}/{cell}/schematic: "
@@ -3104,7 +3660,6 @@ def cli_screenshot(*, expected_pid=None) -> int:
     from virtuoso_bridge import VirtuosoClient
 
     options = {"expected_pid": expected_pid} if expected_pid is not None else {}
-    client = VirtuosoClient.from_env(profile=_get_cli_profile(), **options)
     raw_target = _SCREENSHOT_TARGET[0]
 
     # Resolve target
@@ -3116,7 +3671,8 @@ def cli_screenshot(*, expected_pid=None) -> int:
 
     output = _SCREENSHOT_OUTPUT[0]
 
-    result = client.screenshot(output=output, target=target)
+    with VirtuosoClient.from_env(profile=_get_cli_profile(), **options) as client:
+        result = client.screenshot(output=output, target=target)
     if result.status.value != "success":
         print(f"Error: {result.errors[0] if result.errors else 'screenshot failed'}")
         return 1
@@ -3131,6 +3687,177 @@ def cli_recovery(args) -> int:
             and _project_hint(_get_cli_profile())):
         return 1
     return command(args, _get_cli_profile())
+def cli_sos(*, action: str, lib: str, cell: str, view: str,
+            message: str | None = None, dry_run: bool = False,
+            timeout: float = 60, soscmd: str | None = None,
+            receipt: str | None = None, json_output: bool = False,
+            yes: bool = False, force_cadence_disconnect: bool = False) -> int:
+    """Run one explicit SOS cellview operation."""
+    import json
+    import sys
+    from contextlib import redirect_stdout
+
+    from virtuoso_bridge import VirtuosoClient
+
+    options = {"timeout": timeout}
+    if soscmd is not None:
+        options["soscmd"] = soscmd
+    previous = None
+    reconciliation = None
+    if action == "reconcile":
+        if receipt is None:
+            raise ValueError("SOS reconcile requires --receipt")
+        previous = json.loads(Path(receipt).read_text(encoding="utf-8-sig"))
+        from virtuoso_bridge.virtuoso.sos.diagnostics import validate_receipt
+
+        reconciliation = validate_receipt(lib, cell, view, previous, timeout)
+
+    with redirect_stdout(sys.stderr):
+        try:
+            client = VirtuosoClient.from_env(profile=_get_cli_profile())
+        except Exception as exc:
+            if action != "reconcile" or not isinstance(previous, dict):
+                raise
+            operation, target, _before = reconciliation
+            payload = {
+                "ok": False,
+                "action": "reconcile",
+                "outcome": "unknown",
+                "operation": operation,
+                "assessment": "unavailable",
+                "operation_confirmed": False,
+                "target": target,
+                "diagnostics": [
+                    f"Bridge connection unavailable: {exc}",
+                    "No operation was retried; the original result remains unknown.",
+                ],
+            }
+        else:
+            try:
+                if action == "status":
+                    payload = client.sos.status_cellview(lib, cell, view, **options).to_dict()
+                elif action == "co":
+                    payload = client.sos.checkout_cellview(
+                        lib, cell, view, dry_run=dry_run, **options,
+                    ).to_dict()
+                elif action == "cancel-co":
+                    payload = client.sos.cancel_checkout_cellview(
+                        lib, cell, view, dry_run=dry_run, **options,
+                    ).to_dict()
+                elif action in {"ci", "register"}:
+                    operation = (
+                        client.sos.register_cellview if action == "register"
+                        else client.sos.checkin_cellview
+                    )
+                    payload = operation(
+                        lib, cell, view, message=message or "", dry_run=dry_run, **options,
+                    ).to_dict()
+                elif action == "doctor":
+                    payload = client.sos.diagnose_cellview(lib, cell, view, **options)
+                elif action == "session-doctor":
+                    payload = client.sos.diagnose_session_cellview(lib, cell, view, **options)
+                elif action == "lock-info":
+                    try:
+                        payload = client.sos.lock_info_cellview(
+                            lib, cell, view, **options,
+                        ).to_dict()
+                    except Exception as exc:
+                        payload = {
+                            "ok": False,
+                            "action": "lock_info",
+                            "outcome": "blocked",
+                            "target": {"lib": lib, "cell": cell, "view": view},
+                            "before": None,
+                            "lock": None,
+                            "diagnostics": [str(exc)],
+                        }
+                elif action == "session-restart":
+                    if not dry_run and not yes:
+                        raise ValueError("SOS session-restart requires --dry-run or --yes")
+                    payload = client.sos.restart_session_cellview(
+                        lib, cell, view, dry_run=dry_run,
+                        force_cadence_disconnect=force_cadence_disconnect, **options,
+                    )
+                else:
+                    payload = client.sos.reconcile_cellview(
+                        lib, cell, view, receipt=previous, **options,
+                    )
+            finally:
+                _close_quietly(client)
+
+    if json_output:
+        print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
+    else:
+        _print_sos_result(payload, fallback=(lib, cell, view))
+    outcome = payload.get("outcome")
+    if outcome in {"success", "noop", "dry_run"}:
+        return 0
+    if outcome == "unknown":
+        return 3
+    return 1
+
+
+# What each SOS outcome means for the user; the JSON values stay unchanged.
+_SOS_OUTCOME_MEANING = {
+    "success": "done",
+    "noop": "already in the requested state; nothing was changed",
+    "dry_run": "checks passed; nothing was changed",
+    "blocked": "refused before any change; see the reason below",
+    "failed": "the SOS command failed; it was not retried",
+    "unknown": "the result is not known; check status before retrying",
+}
+
+
+def _progress_to_stderr(message: str) -> None:
+    """Progress lines go to stderr so --json stdout stays parseable."""
+    import sys
+
+    print(message, file=sys.stderr, flush=True)
+
+
+def _print_sos_result(payload: dict, *, fallback: tuple[str, str, str] = ("", "", "")) -> None:
+    target = payload.get("target") or {}
+    lib, cell, view = fallback
+    action = payload.get("action", "sos")
+    outcome = payload.get("outcome", "unknown")
+    meaning = _SOS_OUTCOME_MEANING.get(outcome)
+    if action == "status" and outcome == "blocked":
+        # A read-only query refuses nothing: say that no status was read.
+        meaning = "no SOS status was read for this target; see the reason below"
+    print(f"{action}: {outcome}" + (f" ({meaning})" if meaning else ""))
+    print(f"target: {target.get('lib', lib)}/{target.get('cell', cell)}/{target.get('view', view)}")
+    if target.get("workarea"):
+        print(f"workarea: {target['workarea']}")
+    before = payload.get("before") or {}
+    if before:
+        state_label = "checked out" if before.get("state") == "O" else before.get("state")
+        print(
+            "state: "
+            f"{state_label} revision={before.get('revision')} "
+            f"change={before.get('change')} lock={before.get('lock')}"
+        )
+    session = payload.get("session") or payload.get("session_after") or {}
+    if session:
+        print(
+            "session: "
+            f"running={session.get('running')} offline={session.get('offline_code')} "
+            f"mode={session.get('nowin_code')} project={session.get('project', '')}"
+        )
+    lock = payload.get("lock") or {}
+    if lock:
+        print(
+            "lock: "
+            f"scope={lock.get('scope')} owner={lock.get('owner', '')} "
+            f"workarea={lock.get('workarea', '')} path={lock.get('checkout_path', '')}"
+        )
+    for check in payload.get("checks") or []:
+        print(f"check: {check.get('name')}: {'ok' if check.get('ok') else 'blocked'}: {check.get('detail')}")
+    label = "reason" if outcome == "blocked" else "diagnostic"
+    for diagnostic in payload.get("diagnostics") or []:
+        print(f"{label}: {diagnostic}")
+
+
+_print_result = _print_sos_result
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3189,6 +3916,18 @@ def build_parser() -> argparse.ArgumentParser:
     recovery.add_argument("--recovery-id", default="")
     recovery.add_argument("--expected-epoch", default="")
     recovery.add_argument("--acknowledge-unknown", action="store_true")
+    sp_install = subparsers.add_parser(
+        "install-daemon", help="Install a shared daemon bundle on this Linux Cadence host",
+        description="Run on the Linux Cadence host with the bridge installed. Creates a new "
+                    "protected bundle and prints its CIW load line; never overwrites or starts a daemon.",
+    )
+    sp_install.add_argument("destination", type=Path,
+                            help="New protected directory, e.g. /opt/virtuoso-bridge/v2")
+    sp_install.add_argument("--python", default="python3",
+                            help="Daemon Python executable on the Cadence host (default: python3)")
+    sp_install.add_argument("--scratch-root",
+                            help="Registry root shared with clients; default: daemon environment, then /tmp/virtuoso_bridge_<user>")
+
     sp_init = subparsers.add_parser("init", help="Create a starter .env")
     sp_init.add_argument(
         "remote", nargs="?", default=None,
@@ -3208,16 +3947,27 @@ def build_parser() -> argparse.ArgumentParser:
         ("connect", "Restore transport without deploying or activating resources"),
         ("session-status", "Inspect an explicitly pinned idle session"),
         ("stop", "Stop the SSH tunnel"),
-        ("restart", "Stage/reuse the tunnel and perform one guarded daemon restart"),
+        ("restart", "Guarded restart. Automatic sessions restart without deploying files or reloading setup"),
         ("status", "Check tunnel + daemon status"),
+        ("sessions", "List discovered Virtuoso sessions without connecting"),
         ("license", "Check Spectre license availability"),
     ]:
-        sp = subparsers.add_parser(name, help=hlp)
+        sp = subparsers.add_parser(name, help=hlp, description=hlp)
         sp.add_argument("-p", "--profile", default=None,
                         help="Connection profile (reads VB_*_<profile> env vars)")
         sp.add_argument("--env", default=None,
                         help="Explicit .env file path (highest priority)")
+        if name in ("start", "status", "stop"):
+            sp.add_argument("--port", type=int, metavar="PORT",
+                            help="Select exactly this remote daemon port (stop targets its managed tunnel)")
+        if name == "sessions":
+            sp.add_argument("--json", action="store_true", help="Emit discovered records as JSON")
+        if name == "status":
+            sp.add_argument("--inspect-state", action="store_true",
+                            help="Inspect retained local state paths/endpoints without contacting a daemon")
         if name == "start":
+            sp.add_argument("--replace-setup", action="store_true",
+                            help="Explicitly replace differing generated account bootstrap files (never a running CIW)")
             sp.add_argument("--bind-venv", action="store_true",
                             help="Bind the active virtualenv to this -p profile before starting")
         if name == "connect":
@@ -3306,8 +4056,32 @@ def build_parser() -> argparse.ArgumentParser:
                 "--expected-protocol-version",
                 type=int,
             )
+    sp_doctor = subparsers.add_parser(
+        "doctor",
+        help="Read-only check of configuration, tunnel/daemon, dialogs, Spectre and docs",
+        description=(
+            "Checks what most often breaks a setup and prints OK, WARN, FAIL or SKIP per "
+            "check, with a fix for each WARN/FAIL: configuration, tunnel and daemon "
+            "identity, daemon listen address, remote scratch directory permissions, open "
+            "dialogs and PDK popups, the license checkout policy, Spectre and Cadence "
+            "documentation. Read-only: it never starts, stops or restarts the tunnel or "
+            "daemon, deploys nothing, writes nothing on the remote host, changes no "
+            "Virtuoso setting and dismisses no dialog. Checks that need the daemon are "
+            "skipped when no tunnel or daemon answers. Exit status 1 when a check FAILs."
+        ),
+    )
+    sp_doctor.add_argument("-p", "--profile", default=None,
+                           help="Connection profile (reads VB_*_<profile> env vars)")
+    sp_doctor.add_argument("--env", default=None,
+                           help="Explicit .env file path (highest priority)")
+    sp_doctor.add_argument("--json", action="store_true",
+                           help="Output a JSON list of {name, status, detail, fix}")
+
     sp_profile = subparsers.add_parser("profile", help="Show or edit profile bindings")
     profile_sub = sp_profile.add_subparsers(dest="profile_action", required=True)
+    sp_profile_list = profile_sub.add_parser("list", help="List resolved configuration and sources (no connections)")
+    sp_profile_list.add_argument("--json", action="store_true", help="Machine-readable inventory")
+    sp_profile_list.add_argument("--env", default=None, help="Explicit .env file path (highest priority)")
     sp_profile_show = profile_sub.add_parser("show", help="Show resolved profile")
     sp_profile_show.add_argument("--env", default=None,
                                  help="Explicit .env file path (highest priority)")
@@ -3429,8 +4203,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dismiss.add_argument("--legacy-bulk", action="store_true",
                             help="Explicitly enable unsafe legacy bulk dismissal")
 
-    sp_inspect = subparsers.add_parser("inspect-dialogs", help="Read-only dialog inspection of one explicit CIW process")
-    sp_inspect.add_argument("--pid", type=int, required=True, help="Virtuoso process PID on the GUI host")
+    sp_inspect = subparsers.add_parser("inspect-dialogs", help="Read-only dialog inspection of one CIW process")
+    sp_inspect.add_argument("--pid", type=int, default=None,
+                            help="Virtuoso process PID on the GUI host (default: the PID the running "
+                                 "tunnel's daemon proves in its handshake)")
     sp_inspect.add_argument("--display", default=None, help="Optional expected DISPLAY; otherwise read from that PID")
     sp_inspect.add_argument("--ciw-window", default=None, help="Optional expected CIW X11 window id")
     sp_inspect.add_argument("--timeout", type=float, default=15, help="Inspection time budget in seconds")
@@ -3472,12 +4248,39 @@ def build_parser() -> argparse.ArgumentParser:
     sp_list_windows.add_argument("--env", default=None,
                                  help="Explicit .env file path (highest priority)")
 
+    sp_gui = subparsers.add_parser(
+        "gui",
+        help="Last resort: click/type in a Virtuoso form over X11 (xdotool)",
+        description=(
+            "Drive a form only when no SKILL/mae API makes the setting reach the "
+            "netlist. Coordinates are relative to the window named by --window "
+            "and match the pixels of 'gui shot --window'. Screenshot after every "
+            "action and verify the netlist, not the form."))
+    sp_gui.add_argument("action", choices=["windows", "shot", "pin", "click", "type", "key"])
+    sp_gui.add_argument("--window", default=None, help="Regex matching exactly one window title")
+    sp_gui.add_argument("--at", default=None, help="X,Y relative to the window")
+    sp_gui.add_argument("--text", default=None, help="Text for 'type' (replaces the field)")
+    sp_gui.add_argument("--keys", nargs="+", default=None, help="xdotool key names for 'key'")
+    sp_gui.add_argument("--geometry", default=None, help="X,Y,W,H for 'pin'")
+    sp_gui.add_argument("--count", type=int, default=1, help="Clicks (2 = double-click)")
+    sp_gui.add_argument("-o", "--output", default=None, help="PNG file or directory for 'shot'")
+    sp_gui.add_argument("--region", default=None, help="X,Y,W,H crop for 'shot', window-relative")
+    sp_gui.add_argument("--scale", type=float, default=None, help="Resize factor for 'shot'")
+    sp_gui.add_argument("--shot", default=None, help="After the action, screenshot the window here")
+    sp_gui.add_argument("--display", default=None, help="X display (default VB_DISPLAY or Virtuoso's)")
+    sp_gui.add_argument("-p", "--profile", default=None, help="Connection profile")
+    sp_gui.add_argument("--env", default=None, help="Explicit .env file path (highest priority)")
+
     sp_dismiss_window = subparsers.add_parser(
         "dismiss-window", help="Dismiss one explicit X11 window id")
     sp_dismiss_window.add_argument("window_id", help="X11 window id, e.g. 0x4203583")
     sp_dismiss_window.add_argument(
         "--display", default=None,
         help="Exact X display from inspection; required for inspection-based recovery",
+    )
+    sp_dismiss_window.add_argument(
+        "--pid", type=int, default=None,
+        help="Virtuoso process PID from inspection; uses that process's DISPLAY and Xauthority",
     )
     sp_dismiss_window.add_argument(
         "--action",
@@ -3654,7 +4457,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         action="append",
         default=[],
-        help="Cadence doc root; may be repeated",
+        help=_DOC_ROOT_HELP,
     )
     sp_doc_search.add_argument("--list-roots", action="store_true", help="Print resolved doc roots and exit")
     sp_doc_search.add_argument("-n", "--limit", type=int, default=10, help="Maximum results to return")
@@ -3682,7 +4485,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         action="append",
         default=[],
-        help="Cadence doc root; may be repeated",
+        help=_DOC_ROOT_HELP,
     )
     sp_doc_info.add_argument("--json", action="store_true", help="Output results as JSON")
     sp_doc_info.add_argument("-p", "--profile", default=None, help="Connection profile")
@@ -3742,6 +4545,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp_visio.add_argument("--env", default=None,
                           help="Explicit .env file path (highest priority)")
 
+    # Every command accepts --verbose after its name too; SUPPRESS keeps a
+    # subcommand's default from overwriting a top-level --verbose.
+    verbose_help = "Print each SSH/scp command on stderr (also VB_VERBOSE=1)"
+    parser.add_argument("-v", "--verbose", action="store_true", help=verbose_help)
+    pending = list(subparsers.choices.values())
+    seen: set[int] = set()
+    while pending:
+        sub = pending.pop()
+        if id(sub) in seen:
+            continue
+        seen.add(id(sub))
+        sub.add_argument("-v", "--verbose", action="store_true", default=argparse.SUPPRESS, help=verbose_help)
+        for action in sub._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                pending.extend(action.choices.values())
     return parser
 
 
@@ -3771,7 +4589,43 @@ def main(argv: list[str] | None = None) -> int:
         args.json = True
     if _CLI_JSON_ENVELOPE[0] and hasattr(args, "quiet"):
         args.quiet = False
+    try:
+        return _run_command(parser, args)
+    except KeyboardInterrupt:
+        print("ERROR: interrupted", file=sys.stderr)
+        return 130
+    except Exception as exc:  # noqa: BLE001 - one line for the user, traceback in the log
+        return _report_command_error(exc)
+
+
+def _report_command_error(exc: Exception) -> int:
+    """Print a failed command's error as one line; log its traceback."""
+    import logging
+    import traceback
+
+    from virtuoso_bridge.runtime_paths import command_log_file
+    from virtuoso_bridge.transport.ssh import _setup_command_log
+
+    message = str(exc).strip() or type(exc).__name__
+    where = ""
+    _setup_command_log()
+    if any(getattr(h, "_vb_cmd_log", False) for h in logging.getLogger("virtuoso_bridge").handlers):
+        logging.getLogger(__name__).debug("command failed\n%s", traceback.format_exc())
+        where = f" (traceback in {command_log_file()})"
+    print(f"ERROR: {message}{where}", file=sys.stderr)
+    return 1
+
+
+def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     _CLI_PROFILE[0] = None
+    selected_port = getattr(args, "port", None) if args.command in ("start", "status", "stop") else None
+    if selected_port is not None and not 1 <= selected_port <= 65535:
+        parser.error("--port must be between 1 and 65535")
+    if getattr(args, "verbose", False):
+        os.environ["VB_VERBOSE"] = "1"
+    from virtuoso_bridge.daemon_setup import cli_install_daemon
+    if args.command == "install-daemon" and not args.json_envelope:
+        return cli_install_daemon(args.destination, args.python, args.scratch_root)
     if args.command == "sos" and getattr(args, "json", False):
         from contextlib import redirect_stdout
 
@@ -3794,6 +4648,28 @@ def main(argv: list[str] | None = None) -> int:
         _CLI_PROFILE[0] = profile
     _CLI_ALLOW_REMOTE_BIND[0] = getattr(args, "allow_remote_bind", None)
     dispatch = {
+        "install-daemon": lambda: cli_install_daemon(args.destination, args.python, args.scratch_root),
+        "init": lambda: cli_init(
+            remote=getattr(args, "remote", None),
+            jump=getattr(args, "jump", None),
+            force=getattr(args, "force", False),
+        ),
+        "profile": lambda: cli_profile(
+            action=getattr(args, "profile_action"),
+            profile=getattr(args, "profile", None),
+            json_output=getattr(args, "json", False),
+        ),
+        "start": lambda: (
+            cli_start(selected_port, replace_setup=True)
+            if getattr(args, "replace_setup", False) else cli_start(selected_port)
+        ),
+        "stop": lambda: cli_stop(selected_port),
+        "status": lambda: (
+            cli_status(selected_port, inspect_state=True)
+            if getattr(args, "inspect_state", False) else (cli_status(selected_port) if selected_port is not None else cli_status())
+        ),
+        "sessions": lambda: cli_sessions(getattr(args, "json", False)),
+        "doctor": lambda: cli_doctor(json_output=getattr(args, "json", False)),
         "sos": lambda: cli_sos(
             action=getattr(args, "sos_action"),
             lib=getattr(args, "lib"),
@@ -3809,25 +4685,13 @@ def main(argv: list[str] | None = None) -> int:
             force_cadence_disconnect=getattr(args, "force_cadence_disconnect", False),
         ),
         "recovery": lambda: cli_recovery(args),
-        "init": lambda: cli_init(
-            remote=getattr(args, "remote", None),
-            jump=getattr(args, "jump", None),
-            force=getattr(args, "force", False),
-        ),
-        "profile": lambda: cli_profile(
-            action=getattr(args, "profile_action"),
-            profile=getattr(args, "profile", None),
-        ),
-        "start": cli_start,
         "connect": lambda: cli_connect(timeout=getattr(args, "timeout", 15.0)),
         "session-status": lambda: cli_session_status(expected_epoch=args.expected_epoch, timeout=args.timeout),
-        "stop": cli_stop,
         "restart": lambda: cli_restart(timeout=getattr(args, "timeout", 30.0)),
         "autoload": lambda: cli_autoload(
             action=getattr(args, "action"),
             timeout=getattr(args, "timeout", 10.0),
         ),
-        "status": cli_status,
         "request-status": lambda: cli_request_status(
             request_id=getattr(args, "request_id", None),
             timeout=getattr(args, "timeout", 10.0),
@@ -3892,6 +4756,12 @@ def main(argv: list[str] | None = None) -> int:
             pid=args.pid, display=args.display, ciw_window=args.ciw_window,
             timeout=args.timeout, json_output=getattr(args, "json", False),
         ),
+        "gui": lambda: cli_gui(
+            action=args.action, window=args.window, at=args.at, text=args.text,
+            keys=args.keys, geometry=args.geometry, count=args.count,
+            output=args.output, region=args.region, scale=args.scale,
+            shot=args.shot, display=args.display,
+        ),
         "list-windows": lambda: cli_list_windows(
             json_output=getattr(args, "json", False),
             top_level=getattr(args, "top_level", False),
@@ -3900,6 +4770,7 @@ def main(argv: list[str] | None = None) -> int:
             window_id=getattr(args, "window_id"),
             action=getattr(args, "action", "enter"),
             display=getattr(args, "display", None),
+            pid=getattr(args, "pid", None),
         ),
         "input-targets": lambda: cli_input_targets(args.pid),
         "window-input": lambda: cli_window_input(
@@ -4065,145 +4936,3 @@ _SCREENSHOT_OUTPUT: list[str | None] = [None]
 
 def _get_cli_profile() -> str | None:
     return _CLI_PROFILE[0]
-
-def cli_sos(*, action: str, lib: str, cell: str, view: str,
-            message: str | None = None, dry_run: bool = False,
-            timeout: float = 60, soscmd: str | None = None,
-            receipt: str | None = None, json_output: bool = False,
-            yes: bool = False, force_cadence_disconnect: bool = False) -> int:
-    """Run one explicit SOS cellview operation."""
-    import json
-    import sys
-    from contextlib import redirect_stdout
-
-    from virtuoso_bridge import VirtuosoClient
-
-    options = {"timeout": timeout}
-    if soscmd is not None:
-        options["soscmd"] = soscmd
-    previous = None
-    reconciliation = None
-    if action == "reconcile":
-        if receipt is None:
-            raise ValueError("SOS reconcile requires --receipt")
-        previous = json.loads(Path(receipt).read_text(encoding="utf-8-sig"))
-        from virtuoso_bridge.virtuoso.sos.diagnostics import validate_receipt
-
-        reconciliation = validate_receipt(lib, cell, view, previous, timeout)
-
-    with redirect_stdout(sys.stderr):
-        try:
-            client = VirtuosoClient.from_env(profile=_get_cli_profile())
-        except Exception as exc:
-            if action != "reconcile" or not isinstance(previous, dict):
-                raise
-            operation, target, _before = reconciliation
-            payload = {
-                "ok": False,
-                "action": "reconcile",
-                "outcome": "unknown",
-                "operation": operation,
-                "assessment": "unavailable",
-                "operation_confirmed": False,
-                "target": target,
-                "diagnostics": [
-                    f"Bridge connection unavailable: {exc}",
-                    "No operation was retried; the original result remains unknown.",
-                ],
-            }
-        else:
-            if action == "status":
-                payload = client.sos.status_cellview(lib, cell, view, **options).to_dict()
-            elif action == "co":
-                payload = client.sos.checkout_cellview(
-                    lib, cell, view, dry_run=dry_run, **options,
-                ).to_dict()
-            elif action == "cancel-co":
-                payload = client.sos.cancel_checkout_cellview(
-                    lib, cell, view, dry_run=dry_run, **options,
-                ).to_dict()
-            elif action in {"ci", "register"}:
-                operation = (
-                    client.sos.register_cellview if action == "register"
-                    else client.sos.checkin_cellview
-                )
-                payload = operation(
-                    lib, cell, view, message=message or "", dry_run=dry_run, **options,
-                ).to_dict()
-            elif action == "doctor":
-                payload = client.sos.diagnose_cellview(lib, cell, view, **options)
-            elif action == "session-doctor":
-                payload = client.sos.diagnose_session_cellview(lib, cell, view, **options)
-            elif action == "lock-info":
-                try:
-                    payload = client.sos.lock_info_cellview(
-                        lib, cell, view, **options,
-                    ).to_dict()
-                except Exception as exc:
-                    payload = {
-                        "ok": False,
-                        "action": "lock_info",
-                        "outcome": "blocked",
-                        "target": {"lib": lib, "cell": cell, "view": view},
-                        "before": None,
-                        "lock": None,
-                        "diagnostics": [str(exc)],
-                    }
-            elif action == "session-restart":
-                if not dry_run and not yes:
-                    raise ValueError("SOS session-restart requires --dry-run or --yes")
-                payload = client.sos.restart_session_cellview(
-                    lib, cell, view, dry_run=dry_run,
-                    force_cadence_disconnect=force_cadence_disconnect, **options,
-                )
-            else:
-                payload = client.sos.reconcile_cellview(
-                    lib, cell, view, receipt=previous, **options,
-                )
-
-    if json_output:
-        print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
-    else:
-        _print_sos_result(payload, fallback=(lib, cell, view))
-    outcome = payload.get("outcome")
-    if outcome in {"success", "noop", "dry_run"}:
-        return 0
-    if outcome == "unknown":
-        return 3
-    return 1
-
-def _print_sos_result(payload: dict, *, fallback: tuple[str, str, str] = ("", "", "")) -> None:
-    target = payload.get("target") or {}
-    lib, cell, view = fallback
-    print(f"{payload.get('action', 'sos')}: {payload.get('outcome', 'unknown')}")
-    print(f"target: {target.get('lib', lib)}/{target.get('cell', cell)}/{target.get('view', view)}")
-    if target.get("workarea"):
-        print(f"workarea: {target['workarea']}")
-    before = payload.get("before") or {}
-    if before:
-        state_label = "checked out" if before.get("state") == "O" else before.get("state")
-        print(
-            "state: "
-            f"{state_label} revision={before.get('revision')} "
-            f"change={before.get('change')} lock={before.get('lock')}"
-        )
-    session = payload.get("session") or payload.get("session_after") or {}
-    if session:
-        print(
-            "session: "
-            f"running={session.get('running')} offline={session.get('offline_code')} "
-            f"mode={session.get('nowin_code')} project={session.get('project', '')}"
-        )
-    lock = payload.get("lock") or {}
-    if lock:
-        print(
-            "lock: "
-            f"scope={lock.get('scope')} owner={lock.get('owner', '')} "
-            f"workarea={lock.get('workarea', '')} path={lock.get('checkout_path', '')}"
-        )
-    for check in payload.get("checks") or []:
-        print(f"check: {check.get('name')}: {'ok' if check.get('ok') else 'blocked'}: {check.get('detail')}")
-    for diagnostic in payload.get("diagnostics") or []:
-        print(f"diagnostic: {diagnostic}")
-
-_print_result = _print_sos_result

@@ -338,7 +338,9 @@ def test_x11_expands_tilde_scratch_root_in_real_bounded_shell(monkeypatch, tmp_p
     runner = ShellRunner()
     deployed = x11._ensure_helper(runner, "")
     expected_root = fake_home / "vb_scratch"
-    assert deployed == f"{expected_root.as_posix()}/virtuoso_bridge_alice/laptop/x11/x11_dismiss_dialog.py"
+    digest = hashlib.sha256(x11._HELPER_SCRIPT.read_bytes()).hexdigest()[:16]
+    assert deployed == f"{expected_root.as_posix()}/virtuoso_bridge_alice/laptop/x11/x11_{digest}.py"
+    assert Path(deployed).read_bytes() == x11._HELPER_SCRIPT.read_bytes()
     assert Path(deployed).is_file()
     assert not (work_cwd / "~").exists()
     for d in (

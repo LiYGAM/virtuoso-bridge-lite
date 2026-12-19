@@ -12,6 +12,7 @@ import os
 import shutil
 import stat
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -30,13 +31,17 @@ class _LocalShellRunner:
         self.env = env
         self.uploads: dict[str, str] = {}
 
-    def run_command(self, command: str, timeout=None) -> CommandResult:
+    def run_command(self, command: str, timeout=None, *, retry_transport_errors=True) -> CommandResult:
         proc = subprocess.run(
             ["sh", "-s"], input=command, capture_output=True, text=True, timeout=30, env=self.env,
         )
         return CommandResult(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
 
-    def upload_text(self, text: str, remote_path: str, timeout=None) -> CommandResult:
+    def upload_text(self, text: str, remote_path: str, timeout=None, *, retry_transport_errors=True) -> CommandResult:
+        assert not retry_transport_errors
+        # Exercise the real chmod and SHA-256 checks in the temporary tree.
+        assert Path(remote_path).resolve().is_relative_to(self.root)
+        Path(remote_path).write_text(text, encoding="utf-8")
         self.uploads[remote_path] = text
         return CommandResult(returncode=0, stdout="", stderr="")
 
@@ -45,11 +50,12 @@ def _deploy(monkeypatch, root, runner) -> SSHClient:
     monkeypatch.setattr("virtuoso_bridge.transport.remote_paths.load_vb_env", lambda: None)
     monkeypatch.setenv("VB_REMOTE_SCRATCH_ROOT", str(root))
     monkeypatch.setenv("VB_CLIENT_ID", "client1")
+    runner.root = Path((runner.env or os.environ)["HOME"] if str(root).startswith("~/") else root).resolve()
     client = SSHClient(remote_host="eda-host", remote_user="designer", port=65000)
     client._ssh_runner = runner
     client._deployment_runner = runner
     monkeypatch.setattr(client, "_detect_remote_python", lambda: ("python3", 3, 11))
-    monkeypatch.setattr(client, "_deconflict_remote_port", lambda _runner: None)
+    monkeypatch.setattr(client, "_deconflict_remote_port", lambda _runner, *, _budget: None)
     client.ensure_remote_setup()
     return client
 
@@ -149,10 +155,10 @@ def test_deploy_expands_tilde_scratch_root_via_remote_home(
     # Ensure getent (on Linux) doesn't return the real account home instead of synthetic fake_home.
     real_run = runner.run_command
 
-    def synthetic_run(command: str, timeout=None) -> CommandResult:
+    def synthetic_run(command: str, timeout=None, *, retry_transport_errors=True) -> CommandResult:
         if command == 'getent passwd "$(id -u)" | cut -d: -f6':
             return CommandResult(returncode=0, stdout=f"{fake_home}\n", stderr="")
-        return real_run(command, timeout=timeout)
+        return real_run(command, timeout=timeout, retry_transport_errors=retry_transport_errors)
 
     runner.run_command = synthetic_run  # type: ignore[method-assign]
     client = _deploy(monkeypatch, scratch_setting, runner)

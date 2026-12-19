@@ -85,7 +85,10 @@ def test_exclusive_gate_cannot_be_overtaken_or_reopened_after_retirement(monkeyp
             assert not module._admit_external_connection(
                 Connection(), None, _framed(module, request_id="other", exclusive=False))
         if channel == "submit":
-            assert _submit(module, _request_id())["state"] == ("rejected" if retired else "busy")
+            # A busy ID is permanently refused within the receipt window.
+            # Use a fresh ID to test retirement even on a sub-millisecond run.
+            key = _request_id(suffix=uuid.uuid4().hex[:20])
+            assert _submit(module, key)["state"] == ("rejected" if retired else "busy")
         else:
             req = _legacy(module)
             response = daemon_auth.verify_response_bytes(_exchange(module, req), TOKEN, req["nonce"])

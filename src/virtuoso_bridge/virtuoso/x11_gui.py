@@ -61,6 +61,27 @@ class GuiActionError(RuntimeError):
     """A GUI action was refused or failed; no further input was sent."""
 
 
+class GuiOutcomeUnknown(GuiActionError):
+    """A transport failure after dispatch does not authorize another action."""
+
+    completion = "unknown"
+    retry_safe = False
+
+
+def check_gui_profile(profile: str | None) -> str | None:
+    from virtuoso_bridge import daemon_auth
+    from virtuoso_bridge.profile import resolve_profile
+
+    profile = resolve_profile(profile)
+    if profile and profile.strip().lower() in daemon_auth.PROJECT_PORTS:
+        raise GuiActionError(
+            "Project profiles cannot use gui. Use PID- and DISPLAY-bound "
+            "window-input with --allow-live or the guarded screen command."
+        )
+    return profile
+
+
+
 def _validate_window_id(window_id: str) -> str:
     wid = str(window_id).strip()
     if not _WINDOW_ID_RE.match(wid):
@@ -111,9 +132,9 @@ class X11Gui:
         load_vb_env()
         self._runner = runner
         self._user = user
-        self._profile = profile
+        self._profile = check_gui_profile(profile)
         self._timeout = timeout
-        self._display = _get_display(display) or self._detect_display()
+        self._display = _get_display(display, self._profile) or self._detect_display()
 
     # -- plumbing -------------------------------------------------------------
 
@@ -121,10 +142,23 @@ class X11Gui:
     def display(self) -> str:
         return self._display
 
-    def _sh(self, script: str, *, display: bool = True, timeout: int | None = None):
+    def _sh(self, script: str, *, display: bool = True, timeout: int | None = None,
+            write: bool = False):
         if display:
             script = f"export DISPLAY={shlex.quote(self._display)}; set -e; {script}"
-        return _run(self._runner, f"bash -c {shlex.quote(script)}", timeout or self._timeout)
+        return _run(self._runner, f"bash -c {shlex.quote(script)}", timeout or self._timeout,
+                    retry_transport_errors=not write)
+
+    def _write(self, script: str, what: str) -> None:
+        try:
+            result = self._sh(script, write=True)
+        except Exception as exc:
+            raise GuiOutcomeUnknown(f"{what} failed, completion unknown. Do not retry. {exc}") from exc
+        if result.returncode:
+            raise GuiOutcomeUnknown(
+                f"{what} failed (exit {result.returncode}), completion unknown. Do not retry. "
+                f"{(result.stderr or result.stdout or '').strip()}"
+            )
 
     def _check(self, script: str, what: str) -> str:
         result = self._sh(script)
@@ -195,14 +229,14 @@ class X11Gui:
 
     def raise_window(self, window: GuiWindow) -> None:
         wid = _validate_window_id(window.window_id)
-        self._check(f"wmctrl -i -a {shlex.quote(wid)} && sleep 0.5", f"raise {window.title!r}")
+        self._write(f"wmctrl -i -a {shlex.quote(wid)} && sleep 0.5", f"raise {window.title!r}")
 
     def pin(self, title: str, x: int, y: int, w: int, h: int) -> GuiWindow:
         """Move and resize a window so that recorded coordinates stay valid."""
         ix, iy, iw, ih = int(x), int(y), int(w), int(h)
         window = self.find(title)
         wid = _validate_window_id(window.window_id)
-        self._check(f"wmctrl -i -r {shlex.quote(wid)} -e 0,{ix},{iy},{iw},{ih} && sleep 0.5",
+        self._write(f"wmctrl -i -r {shlex.quote(wid)} -e 0,{ix},{iy},{iw},{ih} && sleep 0.5",
                     f"pin {window.title!r}")
         return self.find(title)
 
@@ -215,7 +249,7 @@ class X11Gui:
         window = self.find(title)
         rx, ry = window.to_root(ix, iy)
         self.raise_window(window)
-        self._check(f"xdotool mousemove --sync {int(rx)} {int(ry)} click --repeat {icount} "
+        self._write(f"xdotool mousemove --sync {int(rx)} {int(ry)} click --repeat {icount} "
                     f"--delay 80 {ibutton} && sleep {delay}", f"click in {window.title!r}")
         return {"action": "click", "window": window.title, "at": [ix, iy], "root": [rx, ry],
                 "count": icount}
@@ -227,7 +261,7 @@ class X11Gui:
         window = self.find(title)
         rx, ry = window.to_root(ix, iy)
         self.raise_window(window)
-        self._check(f"xdotool mousemove --sync {int(rx)} {int(ry)} click --repeat 3 --delay 60 1 && "
+        self._write(f"xdotool mousemove --sync {int(rx)} {int(ry)} click --repeat 3 --delay 60 1 && "
                     f"xdotool key ctrl+a && xdotool type --delay 30 -- {shlex.quote(text)} && "
                     f"xdotool key Tab && sleep {delay}", f"type into {window.title!r}")
         return {"action": "set_text", "window": window.title, "at": [ix, iy], "text": text}
@@ -239,7 +273,7 @@ class X11Gui:
         delay = _format_settle(settle)
         window = self.find(title)
         self.raise_window(window)
-        self._check("xdotool key " + " ".join(shlex.quote(k) for k in keys) + f" && sleep {delay}",
+        self._write("xdotool key " + " ".join(shlex.quote(k) for k in keys) + f" && sleep {delay}",
                     f"keys to {window.title!r}")
         return {"action": "key", "window": window.title, "keys": list(keys)}
 
@@ -281,7 +315,7 @@ class X11Gui:
         if scale_op:
             ops.append(scale_op)
         q = shlex.quote(remote)
-        self._check(f"mkdir -p {shlex.quote(remote_dir)} && import -window root {q}"
+        self._write(f"mkdir -p {shlex.quote(remote_dir)} && import -window root {q}"
                     + (f" && convert {q} {' '.join(ops)} {q}" if ops else ""), "screenshot")
         output = Path(output)
         if output.is_dir():
@@ -293,7 +327,7 @@ class X11Gui:
             result = self._runner.download(remote, output)
             if getattr(result, "returncode", 0) != 0:
                 raise GuiActionError(f"screenshot download failed: {getattr(result, 'stderr', '')}")
-        self._sh(f"rm -f {q}", display=False)
+        self._sh(f"rm -f {q}", display=False, write=True)
         return output
 
     def _scratch_dir(self) -> str:

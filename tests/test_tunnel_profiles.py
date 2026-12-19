@@ -1300,6 +1300,8 @@ def test_ensure_tunnel_reuses_only_matching_managed_listener(monkeypatch, saved_
     monkeypatch.setattr("virtuoso_bridge.transport.tunnel._update_env_file", lambda *a: True)
 
     monkeypatch.setattr(client, "_saved_tunnel_identity_matches", lambda state: True)
+    monkeypatch.setattr("virtuoso_bridge.transport.tunnel._saved_tunnel_pid_matches", lambda pid, *a, **kw: pid == 9876)
+    monkeypatch.setattr("virtuoso_bridge.transport.tunnel._owns_loopback_listener", lambda pid, port: pid == 9876 and port == 65061)
     monkeypatch.setattr(_TunnelRunner, "is_tunnel_alive", property(lambda self: self.tunnel_pid == 9876))
     client.ensure_tunnel()
 
@@ -1395,6 +1397,9 @@ def test_remote_running_state_requires_pid_endpoint_and_reachable_port(monkeypat
         "virtuoso_bridge.transport.tunnel.SSHRunner.can_reach_port",
         lambda port: port == 65061,
     )
+
+    monkeypatch.setattr("virtuoso_bridge.transport.tunnel._saved_tunnel_pid_matches", lambda pid, *a, **kw: pid == 9876)
+    monkeypatch.setattr("virtuoso_bridge.transport.tunnel._owns_loopback_listener", lambda pid, port: pid == 9876 and port == 65061)
 
     assert SSHClient.is_running("t28")
 

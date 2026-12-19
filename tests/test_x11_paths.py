@@ -138,7 +138,7 @@ def test_missing_cached_helpers_redeploy_before_execution(monkeypatch, operation
     monkeypatch.setattr(x11, "_detect_remote_python", lambda *a, **k: "python3")
     monkeypatch.setattr(x11, "default_virtuoso_bridge_dir", lambda *a, **k: "/scratch/space name")
     executions = []
-    def execute(_runner, text, timeout):
+    def execute(_runner, text, timeout, **kwargs):
         executions.append(text)
         assert files
         return SimpleNamespace(returncode=0, stdout=json.dumps({"status": "clear"}), stderr="")
@@ -262,7 +262,7 @@ def test_x11_empty_user_resolves_remote_username_instead_of_unknown(monkeypatch)
     monkeypatch.setenv("VB_CLIENT_ID", "laptop")
 
     class WhoamiRunner(_FakeRunner):
-        def run_command(self, command: str, timeout=None):
+        def run_command(self, command: str, timeout=None, **kwargs):
             self.commands.append(command)
             if command == "whoami":
                 return SimpleNamespace(returncode=0, stdout="alice\n", stderr="")
@@ -430,7 +430,9 @@ def test_x11_wrappers_quote_interpreter_script_and_display(
     monkeypatch.setattr(x11, "_ensure_helper", lambda *a, **k: "/opt/my path/x11's helper.py")
     monkeypatch.setattr(x11, "_detect_remote_python", lambda *a, **k: "/opt/py bin/python3")
 
-    def fake_run(_runner, cmd, timeout):
+    def fake_run(_runner, cmd, timeout, **kwargs):
+        if operation in ("dismiss_window", "bootstrap_ciw", "dismiss_dialogs"):
+            assert kwargs["retry_transport_errors"] is False
         commands.append(cmd)
         return SimpleNamespace(returncode=0, stdout="{}\n", stderr="")
 

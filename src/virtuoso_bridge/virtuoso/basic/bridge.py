@@ -859,6 +859,8 @@ class VirtuosoClient(VirtuosoInterface):
                     self._handshake_busy_retries = 0
                     if (
                         protocol_version == 3
+                        and operation_class == OperationClass.READ_ONLY and not exclusive
+                        and not daemon_auth.project_profile(self._profile)
                         and retry_connect and not used_v2_fallback
                         and raw_response == b"\x15PROTOCOL_V2_REQUIRED"
                     ):
@@ -880,8 +882,16 @@ class VirtuosoClient(VirtuosoInterface):
                     if (
                         result.status == ExecutionStatus.ERROR
                         and result.completion == CompletionStatus.NOT_DISPATCHED
+                        and self._daemon_token
                         and result.errors
-                        and result.errors[0] in _RETRYABLE_BUSY_ERRORS
+                        and (
+                            (result.protocol_version == 2 and result.errors[0] in _RETRYABLE_BUSY_ERRORS)
+                            or (
+                                result.metadata.get("response_status") == "busy"
+                                and result.metadata.get("frame_integrity") == "verified"
+                                and result.errors[0] == "BRIDGE_BUSY"
+                            )
+                        )
                         and time.monotonic() + busy_delay < deadline
                     ):
                         busy_retries += 1
@@ -2522,8 +2532,7 @@ let((result winName ciwNum)
             return remote_posix, True
         return _path_to_posix(p), False
 
-    def _execute_legacy(self, skill_code: str, timeout: float, deadline: float,
-                        caps: dict[str, Any], bound: bool) -> bytes:
+    def _execute_legacy(self, skill_code: str, timeout: float, deadline: float) -> bytes:
         """A legacy endpoint has no ledger. Never replay an uncertain exchange."""
         request_timeout = min(timeout, self._remaining_timeout(deadline))
         payload: dict[str, Any] = {
@@ -2535,17 +2544,8 @@ let((result winName ciwNum)
         if self._daemon_token:
             nonce = secrets.token_hex(16)
             payload["nonce"] = nonce
-            binding_fields = {}
-            if bound:
-                payload.update(op="execute", daemon_instance=caps["daemon_instance"])
-                binding_fields["daemon_instance"] = caps["daemon_instance"]
-            sign = daemon_auth.bound_request_mac if bound else daemon_auth.request_mac
-            payload["mac"] = sign(
-                self._daemon_token,
-                nonce=nonce,
-                skill=skill_code,
-                timeout=request_timeout,
-                **binding_fields,
+            payload["mac"] = daemon_auth.request_mac(
+                self._daemon_token, nonce=nonce, skill=skill_code, timeout=request_timeout,
             )
         self._pending_nonce = nonce
         try:
@@ -2602,9 +2602,12 @@ let((result winName ciwNum)
                       or not re.fullmatch(r"[0-9a-f]{32}", caps["daemon_instance"])):
             raise daemon_auth.DaemonAuthError("Invalid instance-bound execution capabilities")
         if signed and 3 not in caps.get("bridge_protocol_versions", []):
-            if project or exclusive:
-                raise daemon_auth.DaemonAuthError("daemon lacks exclusive v3 admission")
-            return self._execute_legacy(skill_code, timeout, deadline, caps, bound)
+            if project or bound or exclusive or operation_class != OperationClass.READ_ONLY:
+                raise daemon_auth.DaemonAuthError(
+                    "Daemon lacks protocol-v3 admission for this request; only an unbound "
+                    "non-project read-only query can use the legacy protocol"
+                )
+            return self._execute_legacy(skill_code, timeout, deadline)
         nonce = None
         dispatched = False
         try:
@@ -2683,8 +2686,11 @@ let((result winName ciwNum)
                         raise _SkillRequestTransportError(
                             OSError("Bridge authentication failed: " + str(exc)), dispatched=True,
                         ) from exc
-                    if raw[1:].startswith(_V3_MAGIC):
+                    if raw[:1] == b"\x02" and raw[1:].startswith(_V3_MAGIC):
                         raw = raw[1:]
+                    elif raw in {b"\x15" + message.encode("ascii") for message in _RETRYABLE_BUSY_ERRORS}:
+                        # Only the exact authenticated pre-admission errors can be retried.
+                        return raw
                     # Older unbound peers can acknowledge a read-only query
                     # with a signed STX. Never use it as proof of a mutation.
                     elif protocol_version == 3 and (
@@ -2694,6 +2700,12 @@ let((result winName ciwNum)
                         raise _SkillRequestTransportError(
                             OSError("Expected signed protocol-v3 response frame"), dispatched=True,
                         )
+                if raw.startswith(b"\x02") and (
+                    project or bound or exclusive or operation_class != OperationClass.READ_ONLY
+                ):
+                    raise _SkillRequestTransportError(
+                        OSError("Missing protocol-v3 completion evidence"), dispatched=True,
+                    )
                 return raw
         except socket.timeout as exc:
             raise _SkillRequestTimeout(dispatched=dispatched) from exc
@@ -2905,7 +2917,8 @@ let((result winName ciwNum)
                 "RESPONSE_TOO_LARGE",
             }:
                 completion = CompletionStatus.TIMED_OUT_UNKNOWN
-            elif error_text in _RETRYABLE_BUSY_ERRORS or error_text.startswith("BRIDGE_BUSY") or error_text in {
+            elif error_text in _RETRYABLE_BUSY_ERRORS or error_text in {
+                "BRIDGE_BUSY",
                 "AUTH_REQUIRED",
                 "PROTOCOL_V2_REQUIRED",
                 "BRIDGE_RETIRED",
@@ -2916,7 +2929,8 @@ let((result winName ciwNum)
             }:
                 completion = CompletionStatus.NOT_DISPATCHED
             else:
-                completion = CompletionStatus.CONFIRMED
+                # Legacy NAK does not prove whether the CIW ran a mutating operation.
+                completion = CompletionStatus.TIMED_OUT_UNKNOWN
             return VirtuosoResult(
                 status=ExecutionStatus.ERROR,
                 errors=[message],

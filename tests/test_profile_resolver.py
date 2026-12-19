@@ -248,7 +248,8 @@ def test_virtuoso_client_from_env_rejects_cross_user_daemon(monkeypatch, tmp_pat
         def from_env(cls, keep_remote_files=True, profile=None):
             return cls()
 
-    def fake_execute_skill(self, expr, timeout=None):
+    def fake_execute_skill(self, expr, timeout=None, *, operation_class):
+        assert operation_class == "read_only"
         assert expr == 'getShellEnvVar("USER")'
         return VirtuosoResult(status=ExecutionStatus.SUCCESS, output="other_user")
 

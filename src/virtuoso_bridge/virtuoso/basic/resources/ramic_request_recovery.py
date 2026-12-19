@@ -22,7 +22,7 @@ except NameError:
 
 DEFAULT_TTL_SECONDS = 3600.0
 DEFAULT_MAX_FINISHED = 4096
-DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024
+DEFAULT_MAX_FRAME_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_CACHE_BYTES = 32 * 1024 * 1024
 SUBMIT_MAX_PAST_MS = 300000
 SUBMIT_MAX_FUTURE_MS = 30000
@@ -37,6 +37,16 @@ class RequestNotStarted(Exception):
 
 class ExecutionUncertain(Exception):
     """Execution or response attribution is uncertain; poison the IPC lane."""
+
+
+class FrameTooLarge(ExecutionUncertain):
+    """The response exceeded the limit, but its terminator was consumed."""
+
+    def __init__(self, prefix, size):
+        ExecutionUncertain.__init__(self, "Virtuoso response frame exceeds the size limit")
+        self.prefix = prefix
+        self.size = size
+
 
 
 def random_instance_id():
@@ -80,6 +90,7 @@ def read_response_frame(read_one, max_frame_bytes=DEFAULT_MAX_FRAME_BYTES):
     is attribution-unsafe and therefore raises ``ExecutionUncertain``.
     """
     result = bytearray()
+    size = 0
     started = False
     while True:
         try:
@@ -107,10 +118,13 @@ def read_response_frame(read_one, max_frame_bytes=DEFAULT_MAX_FRAME_BYTES):
             started = True
             continue
         if code == 0x1e:
+            if size + 1 > max_frame_bytes:
+                raise FrameTooLarge(_as_bytes(result[:1 + REPLY_TAG_LEN]), size + 1)
             return _as_bytes(result)
-        result.extend(chunk)
-        if len(result) > max_frame_bytes:
-            raise ExecutionUncertain("Virtuoso response frame exceeds the size limit")
+        size += 1
+        # Retain only the configured prefix. Drain through RS even on overflow.
+        if len(result) < max_frame_bytes:
+            result.extend(chunk)
 
 
 def resynchronize(send, read_one):
@@ -438,6 +452,18 @@ class RecoverableRequestManager(object):
             if self._lane_owner == "legacy":
                 self._lane_owner = None
 
+    def existing_submission(self, request_id, skill):
+        """Look up a duplicate without ever starting a new worker."""
+        with self._lock:
+            self._cleanup_locked()
+            entry = self._entries.get(request_id)
+            if entry is None:
+                return None
+            if entry["fingerprint"] != self._fingerprint(skill):
+                return self._ephemeral(request_id, "rejected", "request_id was already used with different SKILL")
+            return self._snapshot_locked(entry)
+
+
     def submit(self, request_id, skill, execute):
         fingerprint = self._fingerprint(skill)
         with self._lock:
@@ -526,7 +552,8 @@ class RecoverableRequestManager(object):
             state = "unknown"
             response = None
             diagnostic = str(exc) or "execution outcome is unknown"
-            poison = diagnostic
+            if not isinstance(exc, FrameTooLarge):
+                poison = diagnostic
             response_size = 0
         except Exception as exc:
             state = "unknown"

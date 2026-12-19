@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from virtuoso_bridge import VirtuosoClient, daemon_auth
-from virtuoso_bridge.models import ExecutionStatus
+from virtuoso_bridge.models import CompletionStatus, ExecutionStatus
 from virtuoso_bridge.virtuoso.dialogs import DialogInspection, DialogTarget
 from virtuoso_bridge.virtuoso.requests import RequestHandle
 from virtuoso_bridge.virtuoso.requests import RequestRecoveryError
@@ -101,6 +101,7 @@ def test_request_triggered_popup_returns_without_cancelling_or_replaying(monkeyp
     assert result.metadata["phase"] == "awaiting_user"
     assert result.metadata["waiting_for_user"] == (status == "blocked")
     assert result.metadata["outcome"] == "unknown"
+    assert result.completion == CompletionStatus.TIMED_OUT_UNKNOWN
     assert result.metadata["request_sent"] is True
     assert [p["op"] for p in wire].count("submit") == 1
     assert all(p["op"] in ("submit", "receipt") for p in wire)
@@ -129,6 +130,7 @@ def test_lost_submit_acknowledgement_preserves_unknown_handle(monkeypatch):
     monkeypatch.setattr(client, "_exchange_payload", dropped)
     result = client.execute_skill("save()", timeout=3)
     assert result.metadata["outcome"] == "unknown"
+    assert result.completion == CompletionStatus.TIMED_OUT_UNKNOWN
     assert result.metadata["request_sent"] is None
     assert result.metadata["request_handle"]
     assert len(wire) == 1
@@ -155,6 +157,7 @@ def test_acknowledged_submission_refusal_is_not_started(monkeypatch, state):
     client, wire, _, _ = setup_client(monkeypatch, [state])
     result = client.execute_skill("save()", timeout=5)
     assert result.metadata["outcome"] == "not_started"
+    assert result.completion == CompletionStatus.NOT_DISPATCHED
     assert result.metadata["request_sent"] is False
     assert len(wire) == 1
 
@@ -175,6 +178,7 @@ def test_receipt_noncompletion_never_proves_original_did_not_execute(monkeypatch
     handle = RequestHandle(request_id="ef" * 16, daemon_instance=INSTANCE, virtuoso_pid=42)
     result = client.requests.receipt(handle)
     assert result.metadata["outcome"] == "unknown"
+    assert result.completion == CompletionStatus.TIMED_OUT_UNKNOWN
     assert not result.ok and wire[0]["op"] == "receipt"
 
 
@@ -188,6 +192,7 @@ def test_unsupported_daemon_never_falls_back_to_legacy_execution(monkeypatch, ca
     client._daemon_caps.update(caps)
     result = client.execute_skill("save()", timeout=5)
     assert result.metadata["outcome"] == "not_started"
+    assert result.completion == CompletionStatus.NOT_DISPATCHED
     assert wire == []
 
 
@@ -218,6 +223,7 @@ def test_malformed_or_misattributed_receipt_is_unknown(monkeypatch, mutation):
     monkeypatch.setattr(client, "_exchange_payload", corrupt)
     result = client.execute_skill("save()", timeout=5)
     assert result.metadata["outcome"] == "unknown"
+    assert result.completion == CompletionStatus.TIMED_OUT_UNKNOWN
 
 
 def test_unsigned_receipt_is_not_trusted(monkeypatch):

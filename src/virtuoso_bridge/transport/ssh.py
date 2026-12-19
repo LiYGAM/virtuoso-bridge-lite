@@ -414,6 +414,60 @@ def _identity_looks_like_ssh_tunnel(
     return True
 
 
+def _owns_loopback_listener(pid: int, port: int) -> bool:
+    """Check the kernel's listener owner, independently of the saved PID."""
+    if type(pid) is not int or type(port) is not int or pid <= 0 or not 0 < port <= 65535:
+        return False
+    try:
+        if os.name == "nt":
+            script = (
+                "$ErrorActionPreference='Stop'; "
+                "$rows=@(Get-NetTCPConnection -State Listen -LocalPort " + str(port) + "); "
+                "if ('127.0.0.1' -notin $rows.LocalAddress) {exit 1}; "
+                "foreach ($row in $rows) {if ($row.OwningProcess -ne " + str(pid) +
+                " -or $row.LocalAddress -notin @('127.0.0.1','::1')) {exit 1}}; 'owned'"
+            )
+            result = subprocess.run(
+                ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True, text=True, timeout=10, **_windows_no_window_kwargs(),
+            )
+            return result.returncode == 0 and result.stdout.strip() == "owned"
+        if sys.platform.startswith("linux"):
+            fds = Path("/proc") / str(pid) / "fd"
+            owned = set()
+            for path in fds.iterdir():
+                try:
+                    owned.add(os.readlink(path))
+                except FileNotFoundError:
+                    continue
+            found = False
+            for name, loopback in (("tcp", "0100007F"), ("tcp6", "00000000000000000000000001000000")):
+                table = Path("/proc/net") / name
+                if name == "tcp6" and not table.exists():
+                    continue
+                for line in table.read_text(encoding="ascii").splitlines()[1:]:
+                    fields = line.split()
+                    address, number = fields[1].split(":")
+                    if fields[3] != "0A" or int(number, 16) != port:
+                        continue
+                    if address != loopback or "socket:[" + fields[9] + "]" not in owned:
+                        return False
+                    found = found or name == "tcp"
+            return found
+        result = subprocess.run(
+            ["lsof", "-nP", "-a", "-iTCP:%d" % port, "-sTCP:LISTEN", "-Fpn"],
+            capture_output=True, text=True, timeout=5,
+        )
+        owners = {v[1:] for v in result.stdout.splitlines() if v.startswith("p")}
+        endpoints = {v[1:] for v in result.stdout.splitlines() if v.startswith("n")}
+        return (result.returncode == 0 and owners == {str(pid)}
+                and "127.0.0.1:%d" % port in endpoints
+                and endpoints <= {"127.0.0.1:%d" % port, "[::1]:%d" % port})
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return False
+
+
+
 def _saved_tunnel_pid_matches(
     pid: Any,
     saved_identity: dict[str, Any] | None = None,
@@ -1419,7 +1473,7 @@ class SSHRunner:
                 **_windows_no_window_kwargs(),
             )
             stderr_text = last.stderr.decode("utf-8", errors="replace")
-            if last.returncode == 0:
+            if last.returncode == 0 or not retry_transport_errors:
                 break
             stderr_first = stderr_text.strip().splitlines()[0] if stderr_text.strip() else ""
             if self._is_cm_failure(last.returncode, stderr_text):

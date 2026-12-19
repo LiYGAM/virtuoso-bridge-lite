@@ -158,6 +158,8 @@ def test_windows_background_process_survives_all_liveness_paths(monkeypatch, win
         }
         monkeypatch.setattr(tunnel.SSHClient, "read_state", staticmethod(lambda profile=None, **_: state))
         # No network is opened: this test concerns the process check only.
+        monkeypatch.setattr(tunnel, "_saved_tunnel_pid_matches", lambda pid, *a, **kw: pid == proc.pid)
+        monkeypatch.setattr(tunnel, "_owns_loopback_listener", lambda pid, port: pid == proc.pid and port == 65433)
         monkeypatch.setattr(ssh.SSHRunner, "can_reach_port", staticmethod(lambda port: port == 65433))
         if path == "is_running":
             alive = tunnel.SSHClient.is_running()

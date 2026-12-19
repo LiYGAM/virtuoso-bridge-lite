@@ -31,6 +31,8 @@ def state_root(tmp_path, monkeypatch):
         lambda profile=None: tmp_path / "legacy-cache" / f"state{'_' + profile if profile else ''}.json",
     )
     monkeypatch.setattr("virtuoso_bridge.transport.tunnel._pid_is_alive", lambda pid: True)
+    monkeypatch.setattr("virtuoso_bridge.transport.tunnel._saved_tunnel_pid_matches", lambda pid, *a, **kw: True)
+    monkeypatch.setattr("virtuoso_bridge.transport.tunnel._owns_loopback_listener", lambda pid, port: True)
     monkeypatch.setattr("virtuoso_bridge.transport.tunnel.SSHRunner.can_reach_port", lambda port: True)
     yield tmp_path / "state"
     set_runtime_env_file(previous)

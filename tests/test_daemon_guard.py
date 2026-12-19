@@ -125,7 +125,7 @@ class FakeClient:
         self.ssh_runner = None
         self.executed: list[str] = []
 
-    def execute_skill(self, skill: str, timeout=None) -> VirtuosoResult:
+    def execute_skill(self, skill: str, timeout=None, **kwargs) -> VirtuosoResult:
         self.executed.append(skill)
         if self.error is not None:
             return VirtuosoResult(status=ExecutionStatus.ERROR, errors=[self.error])
@@ -332,7 +332,7 @@ def test_from_tunnel_executes_only_after_identity_match(monkeypatch, foreign_dae
     # Same user on both sides: guard passes, execution reaches the daemon.
     runner = FakeRunner(whoami="user2", owner="user2")
     client = VirtuosoClient.from_tunnel(_FakeTunnel(foreign_daemon.port, runner))
-    result = client.execute_skill("1+1", timeout=5)
+    result = client.execute_skill("1+1", timeout=5, operation_class="read_only")
     assert result.status == ExecutionStatus.SUCCESS
     assert any("getShellEnvVar" in s for s in foreign_daemon.executed)
 
@@ -342,7 +342,7 @@ def test_from_tunnel_skips_guard_for_local_tunnels(monkeypatch, foreign_daemon) 
     monkeypatch.delenv("VB_REMOTE_USER", raising=False)
     monkeypatch.setenv("VB_ALLOW_UNAUTHENTICATED_DAEMON", "1")
     client = VirtuosoClient.from_tunnel(_FakeTunnel(foreign_daemon.port, None))
-    result = client.execute_skill("1+1", timeout=5)
+    result = client.execute_skill("1+1", timeout=5, operation_class="read_only")
     assert result.status == ExecutionStatus.SUCCESS
 
 
@@ -375,7 +375,8 @@ def test_factory_identity_budget_preserves_slow_match_and_refuses_mismatch(
     monkeypatch.setattr(VirtuosoClient, "_signed_handshake", lambda *args: None)
     probes = []
 
-    def delayed_identity(self, skill, timeout=None):
+    def delayed_identity(self, skill, timeout=None, *, operation_class):
+        assert operation_class == "read_only"
         probes.append((skill, timeout))
         if timeout < 12:
             return VirtuosoResult(

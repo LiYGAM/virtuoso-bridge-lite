@@ -23,6 +23,12 @@ def test_external_tunnel_liveness_does_not_terminate_process(monkeypatch):
         })
         monkeypatch.setattr(SSHRunner, "can_reach_port", staticmethod(lambda port: True))
         assert runner.is_tunnel_alive
+        # A live Python process does not own the recorded SSH listener.
+        assert not SSHClient.is_running()
+        monkeypatch.setattr("virtuoso_bridge.transport.tunnel._saved_tunnel_pid_matches",
+                            lambda pid, *a, **kw: pid == proc.pid)
+        monkeypatch.setattr("virtuoso_bridge.transport.tunnel._owns_loopback_listener",
+                            lambda pid, port: pid == proc.pid and port == 65432)
         assert SSHClient.is_running()
         assert runner.is_tunnel_alive
         # A fresh interpreter checks the persisted PID as the next CLI call does.

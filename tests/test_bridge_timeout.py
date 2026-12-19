@@ -254,7 +254,7 @@ def test_execute_skill_preserves_successful_jump_host_retry(
     # Bare client + auth-off fake daemon: explicit legacy opt-in.
     monkeypatch.setenv("VB_ALLOW_UNAUTHENTICATED_DAEMON", "1")
 
-    result = VirtuosoClient().execute_skill("1+2", timeout=1.0)
+    result = VirtuosoClient().execute_skill("1+2", operation_class="read_only", timeout=1.0)
 
     assert result.status == ExecutionStatus.SUCCESS
     assert result.output == "3"
@@ -316,7 +316,7 @@ def test_execute_skill_preserves_pre_dispatch_reset_retry(
     factory = _SocketFactory([reset, connected])
     _use_fake_network(monkeypatch, clock, factory)
 
-    result = VirtuosoClient(auth_token="test-fork-token", ).execute_skill("1+2", timeout=1.0)
+    result = VirtuosoClient(auth_token="test-fork-token", ).execute_skill("1+2", operation_class="read_only", timeout=1.0)
 
     assert result.status == ExecutionStatus.SUCCESS
     assert result.output == "3"
@@ -568,7 +568,7 @@ def test_protocol_v3_falls_back_only_on_exact_legacy_rejection(
     _use_fake_network(monkeypatch, clock, factory)
 
     result = VirtuosoClient(auth_token="test-fork-token", ).execute_skill(
-        "1+2", timeout=1.0, request_id="req-v3-fallback", exclusive=True
+        "1+2", timeout=1.0, request_id="req-v3-fallback", operation_class=OperationClass.READ_ONLY
     )
 
     first = json.loads(rejected.sent_payloads[0].decode("utf-8"))
@@ -578,9 +578,29 @@ def test_protocol_v3_falls_back_only_on_exact_legacy_rejection(
     assert first["protocol_version"] == 3
     assert second["protocol_version"] == 2
     assert first["request_id"] == second["request_id"] == "req-v3-fallback"
-    assert first["operation_class"] == second["operation_class"] == "unknown"
-    assert first["exclusive"] is second["exclusive"] is True
+    assert first["operation_class"] == second["operation_class"] == "read_only"
+    assert "exclusive" not in first and "exclusive" not in second
     assert len(factory.created) == 2
+
+
+@pytest.mark.parametrize("reply,expected", [
+    (b"\x15PROTOCOL_V2_REQUIRED", CompletionStatus.NOT_DISPATCHED),
+    (b"\x02ok", CompletionStatus.TIMED_OUT_UNKNOWN),
+    (b"\x15BusyError: IPC lane is busy", CompletionStatus.NOT_DISPATCHED),
+])
+def test_unverified_reply_never_replays_or_confirms_exclusive_write(monkeypatch, reply, expected):
+    clock = _FakeClock()
+    peer = _FakeSocket(clock, recv_results=((0.0, reply), (0.0, b"")))
+    factory = _SocketFactory([peer])
+    _use_fake_network(monkeypatch, clock, factory)
+    result = VirtuosoClient(auth_token="test-fork-token").execute_skill(
+        "save()", timeout=1.0, request_id="one", operation_class="mutating", exclusive=True,
+    )
+    assert not result.ok and result.completion == expected
+    assert len(factory.created) == len(peer.sent_payloads) == 1
+    request = json.loads(peer.sent_payloads[0])
+    assert request["request_id"] == "one" and request["exclusive"] is True
+    assert request["protocol_version"] == 3
 
 
 def test_load_il_classifies_the_request_as_mutating(

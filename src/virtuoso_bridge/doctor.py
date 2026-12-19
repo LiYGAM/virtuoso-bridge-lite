@@ -135,12 +135,16 @@ class ReadOnlyVirtuosoClient(VirtuosoClient):
         self.sent: list[str] = []
 
     def execute_skill(self, skill_code: str, timeout: Optional[float] = None, *,
-                      retry_connect: bool = True) -> Any:
+                      retry_connect: bool = True, operation_class: str = "read_only") -> Any:
+        if operation_class != "read_only":
+            raise ValueError("Doctor only admits read-only queries")
         assert_read_only_skill(skill_code)
         self.sent.append(skill_code)
         bound = self._max_timeout if timeout is None else min(timeout, self._max_timeout)
         # Never resend: a request may have reached a CIW that is merely slow.
-        return super().execute_skill(skill_code, timeout=bound, retry_connect=False)
+        return super().execute_skill(
+            skill_code, timeout=bound, retry_connect=False, operation_class=operation_class,
+        )
 
 
 def _is_localhost(host: Optional[str]) -> bool:

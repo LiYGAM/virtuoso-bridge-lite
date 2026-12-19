@@ -160,7 +160,7 @@ def test_audited_helper_persists_exact_result_or_unknown_without_replay(monkeypa
         if lose_final and value['completion']=='events-sent': raise OSError('lost final write')
         atomic(path,value)
     monkeypatch.setattr(h,'_input_atomic',write)
-    payload=dict(context=context,request=request,dry_run=False)
+    payload=dict(context=context,request=request,dry_run=False,display=context["display"])
     if lose_final:
         with pytest.raises(h._InputAuditUncertain): h.audited_window_input(payload)
     else:

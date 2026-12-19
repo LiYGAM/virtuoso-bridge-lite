@@ -169,7 +169,7 @@ def classify_daemon_query_failure(error_text: str) -> str:
 
 
 def _run_skill(client: Any, expr: str, timeout: int) -> str:
-    result = client.execute_skill(expr, timeout=timeout)
+    result = client.execute_skill(expr, timeout=timeout, operation_class="read_only")
     if result.status != ExecutionStatus.SUCCESS:
         raise RuntimeError("; ".join(result.errors) or f"daemon query failed: {expr}")
     return clean_skill_output(result.output)

@@ -32,6 +32,12 @@ class Endpoint:
                 continue
             connection.settimeout(2)
             self.module.handle_external_connection(connection, address)
+            if not self.module._REQUEST_QUEUE.empty():
+                admitted = self.module._REQUEST_QUEUE.get_nowait()
+                try:
+                    self.module._execute_admitted(admitted)
+                finally:
+                    self.module._REQUEST_QUEUE.task_done()
 
     def close(self):
         self.stop.set()
@@ -50,7 +56,7 @@ def endpoints(monkeypatch, tmp_path):
         module.virtuoso_pid = pid
         executed = []
         monkeypatch.setattr(module, "_transmit_and_read",
-                            lambda skill, timeout: executed.append(skill) or b"\x022")
+                            lambda skill, timeout=None: executed.append(skill) or b"\x022")
         endpoint = Endpoint(module, port)
         owned.append(endpoint)
         record = row(endpoint.port, pid)

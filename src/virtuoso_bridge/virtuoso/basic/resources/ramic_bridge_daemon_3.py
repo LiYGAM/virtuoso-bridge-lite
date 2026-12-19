@@ -29,6 +29,7 @@ try:
     from ramic_request_recovery import (
         DeferredFiles,
         ExecutionUncertain,
+        FrameTooLarge,
         REPLY_TAG_PREFIX,
         RecoverableRequestManager,
         RequestNotStarted,
@@ -43,6 +44,7 @@ except ImportError:
     from virtuoso_bridge.virtuoso.basic.resources.ramic_request_recovery import (
         DeferredFiles,
         ExecutionUncertain,
+        FrameTooLarge,
         REPLY_TAG_PREFIX,
         RecoverableRequestManager,
         RequestNotStarted,
@@ -311,7 +313,10 @@ def _auth_error(request_data, kind, consume_nonce=True):
     (regular SKILL execution).  The MAC covers the complete request for its
     kind, so no field can be tampered with in flight.
     """
-    if kind == "req" and _INSTANCE_LEASE is not None:
+    if kind == "req" and _INSTANCE_LEASE is not None and (
+            not BRIDGE_TOKEN or request_data.get("protocol_version") != 3
+            or not request_data.get("frame_mac") or "auth_token" in request_data
+            or request_data.get("daemon_instance") != _RECOVERY.instance_id):
         return "AuthError: registered daemon requires instance-bound execution; update the client"
     if not BRIDGE_TOKEN:
         if kind in ("recoverable", "bound"):
@@ -429,7 +434,7 @@ def _capabilities_body():
             "build": "instance-discovery-3",
             "virtuoso_pid": virtuoso_pid,
             "profile": PROFILE if PROJECT else None,
-            "bridge_protocol_versions": [] if _INSTANCE_LEASE else list(PROTOCOL_VERSIONS),
+            "bridge_protocol_versions": list(PROTOCOL_VERSIONS),
             "instance_record": _INSTANCE_LEASE.metadata if _INSTANCE_LEASE else None,
             "recoverable_requests": 1 if BRIDGE_TOKEN and not PROJECT else 0,
             "instance_bound_requests": 1 if BRIDGE_TOKEN else 0,
@@ -601,7 +606,7 @@ def _format_client_response(
 _REQUESTS = {}
 _REQUEST_ORDER = []
 _RESPONSE_CACHE = {}
-_STATE_LOCK = threading.Lock()
+_STATE_LOCK = threading.RLock()
 _ACTIVE_REQUEST_ID = None
 _MAX_REQUESTS = 64
 _RESPONSE_CACHE_BYTES = 0
@@ -1051,7 +1056,10 @@ stdout_fd = sys.stdout.fileno()
 stdout_fl = _fcntl_or_die(stdout_fd, _f_getfl)
 _fcntl_or_die(stdout_fd, _f_setfl, stdout_fl & ~_o_nonblock)
 
-_RECOVERY = RecoverableRequestManager()
+_RECOVERY = RecoverableRequestManager(
+    max_frame_bytes=_MAX_RESPONSE_BYTES,
+    max_cache_bytes=max(_MAX_RESPONSE_BYTES, _MAX_RESPONSE_CACHE_BYTES),
+)
 # Set by a CIW handler that echoes reply tags (ramic_bridge.il); a daemon
 # started by an older handler keeps untagged, in-order replies.
 _REPLY_TAGS = os.environ.get("RB_REPLY_TAGS") == "1"
@@ -1249,7 +1257,15 @@ def _transmit_and_read(skill_code, watchdog_seconds=None):
             return sys.stdin.buffer.read(1)
 
         while True:
-            response = read_response_frame(read_one)
+            try:
+                response = read_response_frame(read_one, _MAX_RESPONSE_BYTES + (len(tag) if tag else 0))
+            except FrameTooLarge as exc:
+                if tag is not None and frame_tag(exc.prefix) != tag:
+                    _DEFERRED_FILES.release(frame_tag(exc.prefix))
+                    continue
+                answered = True
+                exc.size -= len(tag) if tag else 0
+                raise
             if tag is None:
                 break
             untagged = strip_reply_tag(response, tag)
@@ -1557,9 +1573,7 @@ def _authenticate_connection(conn, request):
         return conn, request, True
     if request.get("op") not in (None, "execute"):
         raise RequestProtocolError("INVALID_EXECUTION_OPERATION")
-    if _INSTANCE_LEASE:
-        raise RequestProtocolError("INSTANCE_BINDING_REQUIRED")
-    if AUTH_TOKEN and request.get("auth_token"):
+    if not _INSTANCE_LEASE and AUTH_TOKEN and request.get("auth_token"):
         return conn, request, False
     error = _auth_error(request, "req")
     if not error and BRIDGE_TOKEN and any(key in request for key in ("protocol_version", "frame_mac", "request_id", "operation_class", "exclusive")):
@@ -1622,9 +1636,6 @@ def _admit_external_connection(conn, addr, request_data=None):
         request_digest = hashlib.sha256(
             (operation_class + "\x00" + skill_code).encode("utf-8")
         ).hexdigest()
-        if not PROJECT and _RECOVERY.lane_state().get("detail") == "recoverable":
-            _safe_sendall(conn, _busy_response(protocol_version, request_id, request_digest))
-            return False
         request_generation = uuid.uuid4().hex
         admitted = (
             conn,
@@ -1642,7 +1653,12 @@ def _admit_external_connection(conn, addr, request_data=None):
         response = None
         with _STATE_LOCK:
             previous = _REQUESTS.get(request_id)
-            if previous and previous.get("request_digest_sha256") != request_digest:
+            if _RETIRE_EVENT.is_set():
+                response = _format_client_response(
+                    protocol_version, request_id, "rejected", "NAK", "BRIDGE_RETIRED",
+                    request_digest_sha256=request_digest,
+                )
+            elif previous and previous.get("request_digest_sha256") != request_digest:
                 response = _format_client_response(
                     protocol_version, request_id, "rejected", "NAK",
                     "REQUEST_ID_CONFLICT", request_digest_sha256=request_digest,
@@ -1700,7 +1716,9 @@ def _admit_external_connection(conn, addr, request_data=None):
                     and (_REQUESTS.get(_ACTIVE_REQUEST_ID) or {}).get("state")
                     == "late_waiting_operator"
                 )
-                if _EXCLUSIVE_REQUEST_ID:
+                if (_EXCLUSIVE_REQUEST_ID
+                        or (_REQUESTS.get(_ACTIVE_REQUEST_ID) or {}).get("channel") in ("legacy", "submit")
+                        or _RECOVERY.lane_state().get("detail") == "recoverable"):
                     _REJECTED_BUSY_COUNT += 1
                     response = _busy_response(
                         protocol_version, request_id, request_digest
@@ -1835,7 +1853,7 @@ def _execute_admitted(admitted):
     poison = None
 
     try:
-        if _monotonic() >= deadline:
+        if _RETIRE_EVENT.is_set() or _monotonic() >= deadline:
             _expire_queued_request(request_id, request_generation, operation_class,
                                    protocol_version, request_digest, conn)
             return
@@ -1874,6 +1892,15 @@ def _execute_admitted(admitted):
         # Drain late replies without interrupting or replaying the original command.
         try:
             returnData = _transmit_and_read(skill_code)
+        except FrameTooLarge as exc:
+            _finalize_request(request_id, request_generation, "response_too_large",
+                              response_size_bytes=exc.size - 1, response_too_large=True,
+                              finished_at_epoch=time.time())
+            _safe_sendall(conn, _format_client_response(
+                protocol_version, request_id, "transport_unknown", "NAK",
+                "RESPONSE_TOO_LARGE", request_digest_sha256=request_digest,
+            ))
+            return
         except RequestNotStarted:
             raise
         except Exception as exc:
@@ -2080,6 +2107,79 @@ def _request_worker():
 
 
 
+def _reserve_direct(request_id, skill, channel):
+    """Reserve a non-queued execution while holding the shared admission lock."""
+    if _RETIRE_EVENT.is_set():
+        return None, "BRIDGE_RETIRED"
+    if request_id in _REQUESTS:
+        return None, "REQUEST_ALREADY_SEEN_NO_CACHED_RESPONSE"
+    # A worker may already have popped the queue but not yet set ACTIVE.
+    if (_EXCLUSIVE_REQUEST_ID or _ACTIVE_REQUEST_ID or not _REQUEST_QUEUE.empty()
+            or any(item.get("state") == "queued" for item in _REQUESTS.values())):
+        return None, "IPC lane is busy"
+    generation = uuid.uuid4().hex
+    now = time.time()
+    _record_request(
+        request_id, "running", request_generation=generation, operation_class="unknown",
+        protocol_version=1, channel=channel, admitted_daemon_epoch=DAEMON_EPOCH,
+        admitted_daemon_build_sha256=DAEMON_BUILD_SHA256 or None,
+        request_digest_sha256=hashlib.sha256(("unknown\x00" + skill).encode("utf-8")).hexdigest(),
+        queued_at_epoch=now, started_at_epoch=now, heartbeat_at_epoch=now, exclusive=False,
+    )
+    return generation, None
+
+
+def _submit_admitted(request_id, skill):
+    """Run submit-once through the same exclusion gate as framed requests."""
+    with _STATE_LOCK:
+        existing = _RECOVERY.existing_submission(request_id, skill)
+        if existing is not None:
+            return existing
+        generation, reason = _reserve_direct(request_id, skill, "submit")
+        if reason:
+            state = "busy" if reason == "IPC lane is busy" else "rejected"
+            if reason == "REQUEST_ALREADY_SEEN_NO_CACHED_RESPONSE":
+                state = "unknown"
+            return dict(request_id=request_id, daemon_instance=_RECOVERY.instance_id,
+                        state=state, diagnostic=reason)
+
+        def execute(code):
+            state = "transport_unknown"
+            try:
+                response = _execute_recoverable(code)
+                state = "succeeded" if response.startswith("\x02") else "failed"
+                return response
+            except RequestNotStarted:
+                state = "expired_before_dispatch"
+                raise
+            except FrameTooLarge:
+                state = "response_too_large"
+                raise
+            finally:
+                _finalize_request(request_id, generation, state, finished_at_epoch=time.time())
+
+        try:
+            reply = _RECOVERY.submit(request_id, skill, execute)
+        except Exception:
+            _finalize_request(request_id, generation, "transport_unknown", finished_at_epoch=time.time())
+            raise
+        if reply["state"] in ("busy", "rejected"):
+            _finalize_request(request_id, generation, "expired_before_dispatch", finished_at_epoch=time.time())
+        return reply
+
+
+def _admit_legacy(request_id, skill):
+    with _STATE_LOCK:
+        generation, reason = _reserve_direct(request_id, skill, "legacy")
+        if reason:
+            return None, reason
+        acquired, diagnostic = _RECOVERY.try_begin_legacy()
+        if not acquired:
+            _finalize_request(request_id, generation, "expired_before_dispatch", finished_at_epoch=time.time())
+            return None, diagnostic
+        return generation, None
+
+
 def handle_external_connection(conn, addr):
     queued = False
     try:
@@ -2130,9 +2230,7 @@ def handle_external_connection(conn, addr):
             elif request_data["op"] == "receipt":
                 reply = _RECOVERY.receipt(request_id)
             else:
-                reply = _RECOVERY.submit(
-                    request_id, request_data["skill"], _execute_recoverable
-                )
+                reply = _submit_admitted(request_id, request_data["skill"])
                 # A client may let the reply wait briefly for a quick result.
                 wait_ms = request_data.get("wait_ms")
                 if (reply.get("state") == "running" and isinstance(wait_ms, int)
@@ -2147,18 +2245,25 @@ def handle_external_connection(conn, addr):
             _safe_sendall(conn, ("\x15" + auth_error).encode("utf-8"))
             return
 
-        acquired, diagnostic = _RECOVERY.try_begin_legacy()
-        if not acquired:
+        legacy_id = str(request_nonce or uuid.uuid4().hex)
+        generation, diagnostic = _admit_legacy(legacy_id, request_data["skill"])
+        if not generation:
             return_data = ("\x15BusyError: " + diagnostic).encode("utf-8")
             _safe_sendall(conn, _signed_response(request_nonce, return_data))
             return
 
         poison = None
+        state = "transport_unknown"
         try:
             return_data = _transmit_and_read(
                 request_data["skill"], request_data["timeout"]
             )
+            state = "succeeded" if return_data[:1] == b"\x02" else "failed"
+        except FrameTooLarge:
+            state = "response_too_large"
+            return_data = b"\x15RESPONSE_TOO_LARGE"
         except RequestNotStarted as exc:
+            state = "expired_before_dispatch"
             return_data = ("\x15" + str(exc)).encode("utf-8")
         except ExecutionUncertain as exc:
             poison = str(exc) or "legacy execution outcome is unknown"
@@ -2167,7 +2272,9 @@ def handle_external_connection(conn, addr):
             poison = "unexpected legacy failure after possible transmission: %s" % exc
             return_data = ("\x15" + poison).encode("utf-8")
         finally:
-            _RECOVERY.finish_legacy(poison)
+            with _STATE_LOCK:
+                _RECOVERY.finish_legacy(poison)
+                _finalize_request(legacy_id, generation, state, finished_at_epoch=time.time())
 
         _safe_sendall(conn, _signed_response(request_nonce, return_data))
 

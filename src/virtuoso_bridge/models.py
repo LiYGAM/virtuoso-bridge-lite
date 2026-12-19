@@ -7,7 +7,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 class ExecutionStatus(str, Enum):
     """Execution status."""
@@ -47,6 +47,16 @@ class VirtuosoResult(BaseModel):
     completion: CompletionStatus = CompletionStatus.CONFIRMED
     request_id: str | None = None
     protocol_version: int | None = None
+
+    @model_validator(mode="after")
+    def _honor_delivery_evidence(self) -> "VirtuosoResult":
+        # Do not let the compatibility default overrule transport evidence.
+        outcome = self.metadata.get("outcome")
+        if outcome == "unknown" or self.metadata.get("request_state") in ("running", "unknown"):
+            self.completion = CompletionStatus.TIMED_OUT_UNKNOWN
+        elif outcome == "not_started" and self.metadata.get("request_sent") is False:
+            self.completion = CompletionStatus.NOT_DISPATCHED
+        return self
 
     @property
     def ok(self) -> bool:

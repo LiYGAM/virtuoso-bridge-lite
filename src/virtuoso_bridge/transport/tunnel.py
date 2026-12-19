@@ -53,6 +53,7 @@ from virtuoso_bridge.transport.ssh import (
     _pid_is_alive,
     _process_identity,
     _saved_tunnel_pid_matches,
+    _owns_loopback_listener,
     ssh_backend_env_from_os,
     ssh_proxy_url_from_os,
     verbose_from_env,
@@ -686,11 +687,11 @@ def resolve_auth_token(profile: str | None = None, *, create: bool = False) -> s
     if daemon_auth.project_profile(profile):
         if os.getenv(f"VB_AUTH_TOKEN{suffix}") or os.getenv("VB_AUTH_TOKEN"):
             raise daemon_auth.DaemonTokenError("Project forbids credential overrides")
-        return _read_auth_token_file(_auth_token_file(profile))
-    for key in (f"VB_AUTH_TOKEN{suffix}", "VB_AUTH_TOKEN"):
-        value = os.getenv(key, "").strip()
-        if value:
-            return value
+    else:
+        for key in (f"VB_AUTH_TOKEN{suffix}", "VB_AUTH_TOKEN"):
+            value = os.getenv(key, "").strip()
+            if value:
+                return value
     path = _auth_token_file(profile)
     if path.exists() or path.is_symlink():
         return _read_auth_token_file(path)
@@ -2636,7 +2637,8 @@ class SSHClient:
         if not endpoints_match or not _pid_is_alive(pid):
             return False
         saved_identity = state.get("tunnel_identity")
-        if saved_identity is not None and not _saved_tunnel_pid_matches(pid, saved_identity):
+        if (not _saved_tunnel_pid_matches(pid, saved_identity, local_port=local_port, remote_port=self._port)
+                or not _owns_loopback_listener(pid, local_port)):
             return False
         if not SSHRunner.can_reach_port(local_port):
             return False
@@ -4115,7 +4117,8 @@ class SSHClient:
         if not 1 <= local_port <= 65535 or not _pid_is_alive(pid):
             return False
         saved_identity = state.get("tunnel_identity")
-        if saved_identity is not None and not _saved_tunnel_pid_matches(pid, saved_identity):
+        if (not _saved_tunnel_pid_matches(pid, saved_identity, local_port=local_port, remote_port=remote_port)
+                or not _owns_loopback_listener(pid, local_port)):
             return False
         return SSHRunner.can_reach_port(local_port)
 

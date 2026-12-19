@@ -151,7 +151,8 @@ class FakeDaemonClient:
         caps = self._ensure_daemon_capabilities(None)
         return caps.get("virtuoso_pid") if caps.get("auth") == "on" else None
 
-    def execute_skill(self, expr, timeout=None, *, retry_connect=True):
+    def execute_skill(self, expr, timeout=None, *, retry_connect=True, operation_class="read_only"):
+        assert operation_class == "read_only"
         self.sent.append(expr)
         for key, value in self.skill.items():
             if key in expr:
@@ -966,13 +967,14 @@ def test_read_only_client_refuses_before_sending_and_bounds_time(monkeypatch):
     client = doctor.ReadOnlyVirtuosoClient(daemon_token=TOKEN, max_timeout=3)
     sent = []
     monkeypatch.setattr(client, "_execute_skill_unguarded",
-                        lambda code, timeout=None, retry_connect=True: sent.append((code, timeout, retry_connect))
+                        lambda code, timeout=None, retry_connect=True, **kw:
+                        sent.append((code, timeout, retry_connect, kw["operation_class"]))
                         or _ok("2"))
     with pytest.raises(ValueError):
         client.execute_skill('envSetVal("license" "ADE_UseNextLicense" \'string "always")')
     assert sent == []
     client.execute_skill("1+1", timeout=60)
-    assert sent == [("1+1", 3, False)]
+    assert sent == [("1+1", 3, False, "read_only")]
 
 
 def test_read_only_runner_bounds_time_and_has_no_transfers():

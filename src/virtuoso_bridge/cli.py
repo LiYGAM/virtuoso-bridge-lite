@@ -2736,7 +2736,7 @@ def cli_gui(*, action: str, window: str | None = None, at: str | None = None,
     """Last-resort X11 form driving; see skills/virtuoso/references/gui-fallback.md."""
     import json
     _load_cli_env()
-    from virtuoso_bridge.virtuoso.x11_gui import GuiActionError, X11Gui, window_dict
+    from virtuoso_bridge.virtuoso.x11_gui import GuiActionError, X11Gui, check_gui_profile, window_dict
 
     def ints(value: str, n: int, name: str) -> list[int]:
         parts = [int(v) for v in value.replace("x", ",").replace("+", ",").split(",") if v != ""]
@@ -2744,9 +2744,11 @@ def cli_gui(*, action: str, window: str | None = None, at: str | None = None,
             raise GuiActionError(f"{name} needs {n} integers, got {value!r}")
         return parts
 
-    runner, user = _make_ssh_runner()
+    runner = None
     try:
-        gui = X11Gui(runner, user, display=display, profile=_get_cli_profile())
+        profile = check_gui_profile(_get_cli_profile())
+        runner, user = _make_ssh_runner()
+        gui = X11Gui(runner, user, display=display, profile=profile)
         if action == "windows":
             missing = gui.missing_tools()
             if missing:
@@ -4557,6 +4559,8 @@ def build_parser() -> argparse.ArgumentParser:
             continue
         seen.add(id(sub))
         sub.add_argument("-v", "--verbose", action="store_true", default=argparse.SUPPRESS, help=verbose_help)
+        sub.add_argument("--json-envelope", action="store_true", default=argparse.SUPPRESS,
+                         help="Emit one stable machine-readable command envelope")
         for action in sub._actions:
             if isinstance(action, argparse._SubParsersAction):
                 pending.extend(action.choices.values())

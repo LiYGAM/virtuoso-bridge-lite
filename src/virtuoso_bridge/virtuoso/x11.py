@@ -402,7 +402,7 @@ if len(owned) != 1 or int(({window_id!r} if {client_area!r} else owned[0].get('f
             else:
                 launch_path = str(launcher)
             result = _run(runner, f"{py} {shlex.quote(launch_path)}", timeout=20,
-                          retry_transport_errors=not project)
+                          retry_transport_errors=False)
         if result.returncode:
             raise RuntimeError(result.stderr or result.stdout or "Desktop capture failed")
         if window_id:
@@ -430,7 +430,8 @@ if len(owned) != 1 or int(({window_id!r} if {client_area!r} else owned[0].get('f
                 "capture_scope": "visible-rectangle" if window_id else "desktop",
                 "client_area": client_area, "may_include_overlapping_windows": True}
     finally:
-        _run(runner, f"rm -f -- {shlex.quote(remote)} {shlex.quote(remote + '.py')}", timeout=10)
+        _run(runner, f"rm -f -- {shlex.quote(remote)} {shlex.quote(remote + '.py')}", timeout=10,
+             retry_transport_errors=False)
 
 
 def find_dialogs(
@@ -626,7 +627,7 @@ def dialog_close_exchange(
         raise ValueError("Dialog action request exceeds bounded shell payload")
     command = (f"printf %s {shlex.quote(encoded)} | base64 -d | "
                f"{shlex.quote(py)} {shlex.quote(script)}")
-    result = _run(runner, command, timeout=remaining())
+    result = _run(runner, command, timeout=remaining(), retry_transport_errors=False)
     if len(result.stdout or "") > 8 * 1024 * 1024:
         raise RuntimeError(result.stderr or "Dialog action helper failed")
     answer = json.loads(result.stdout)
@@ -636,6 +637,20 @@ def dialog_close_exchange(
     if result.returncode and not (result.returncode == 2 and refused):
         raise RuntimeError(result.stderr or "Dialog action helper failed")
     return answer
+
+
+def _dispatch_x11_action(runner, command, timeout):
+    """Keep possible delivery distinct from an explicit preflight refusal."""
+    try:
+        result = _run(runner, command, timeout=timeout, retry_transport_errors=False)
+    except Exception as exc:
+        error = str(exc)
+    else:
+        if result.returncode not in (124, 255, -1):
+            return _parse_result(result)
+        error = result.stderr or "X11 action transport failed"
+    return [dict(error=error, completion="unknown", sent=None, verified=False, retry_safe=False)]
+
 
 
 def dismiss_window(
@@ -673,8 +688,7 @@ def dismiss_window(
         cmd += f" --pid {pid}"
     if resolved:
         cmd += f" {shlex.quote(resolved)}"
-    result = _run(runner, cmd, timeout=15)
-    return _parse_result(result)
+    return _dispatch_x11_action(runner, cmd, timeout=15)
 
 
 def window_input(
@@ -728,6 +742,11 @@ def window_input(
         py = _detect_remote_python(runner)
         if daemon_auth.project_profile(profile):
             resolved = _project_input_identity(runner, profile, request.get("expected_pid"), resolved, py)
+        if audit_context is not None:
+            admitted_display = audit_context.get("display")
+            if not admitted_display or (resolved and resolved != admitted_display):
+                raise ValueError("Input DISPLAY differs from audited admission")
+            resolved = resolved or admitted_display
         script = _ensure_helper(runner, user, profile)
     except Exception as exc:
         result=dict(error=str(exc), stage='before-helper-dispatch', sent=False,
@@ -738,46 +757,45 @@ def window_input(
                           parameters_sha256=audit_context['parameters_sha256'])
         return [result]
     import base64
-    encoded_title = base64.b64encode(expect_title.encode("utf-8")).decode("ascii")
-    cmd = (
-        f"{py} {shlex.quote(script)} --window-input {shlex.quote(window_id)} "
-        f"--expect-title-base64 {shlex.quote(encoded_title)} "
-        f"--action {shlex.quote(action)} "
-        f"--button {int(button)} --settle-ms {int(settle_ms)} "
-        f"--hold-ms {int(hold_ms)} --drag-duration-ms {int(drag_duration_ms)} "
-        f"--drag-steps {int(drag_steps)} --postcondition {shlex.quote(postcondition)}"
-    )
-    if x is not None:
-        cmd += f" --x {int(x)}"
-    if y is not None:
-        cmd += f" --y {int(y)}"
-    if text is not None:
-        import base64
-        encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
-        cmd += f" --text-base64 {shlex.quote(encoded)}"
-    if key is not None:
-        cmd += f" --key {shlex.quote(key)}"
-    if allow_live:
-        cmd += " --allow-live"
-    if dry_run:
-        cmd += " --dry-run"
-    if to_x is not None:
-        cmd += f" --to-x {int(to_x)}"
-    if to_y is not None:
-        cmd += f" --to-y {int(to_y)}"
-    if post_expect_title is not None:
-        encoded_post_title = base64.b64encode(post_expect_title.encode("utf-8")).decode("ascii")
-        cmd += f" --post-expect-title-base64 {shlex.quote(encoded_post_title)}"
-    if input_options:
-        import base64
-        encoded = base64.b64encode(json.dumps(input_options, allow_nan=False).encode("utf-8")).decode("ascii")
-        cmd += f" --input-options-base64 {shlex.quote(encoded)}"
-    if resolved:
-        cmd += f" {shlex.quote(resolved)}"
     if audit_context is not None:
-        payload = dict(context=audit_context, request=request, dry_run=dry_run)
-        encoded = base64.b64encode(json.dumps(payload).encode('utf-8')).decode('ascii')
+        payload = dict(context=audit_context, request=request, dry_run=dry_run, display=resolved)
+        encoded = base64.b64encode(json.dumps(payload, allow_nan=False).encode("utf-8")).decode("ascii")
         cmd = f"{py} {shlex.quote(script)} --audited-input-base64 {shlex.quote(encoded)}"
+    else:
+        encoded_title = base64.b64encode(expect_title.encode("utf-8")).decode("ascii")
+        cmd = (
+            f"{py} {shlex.quote(script)} --window-input {shlex.quote(window_id)} "
+            f"--expect-title-base64 {shlex.quote(encoded_title)} "
+            f"--action {shlex.quote(action)} "
+            f"--button {int(button)} --settle-ms {int(settle_ms)} "
+            f"--hold-ms {int(hold_ms)} --drag-duration-ms {int(drag_duration_ms)} "
+            f"--drag-steps {int(drag_steps)} --postcondition {shlex.quote(postcondition)}"
+        )
+        if x is not None:
+            cmd += f" --x {int(x)}"
+        if y is not None:
+            cmd += f" --y {int(y)}"
+        if text is not None:
+            encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            cmd += f" --text-base64 {shlex.quote(encoded)}"
+        if key is not None:
+            cmd += f" --key {shlex.quote(key)}"
+        if allow_live:
+            cmd += " --allow-live"
+        if dry_run:
+            cmd += " --dry-run"
+        if to_x is not None:
+            cmd += f" --to-x {int(to_x)}"
+        if to_y is not None:
+            cmd += f" --to-y {int(to_y)}"
+        if post_expect_title is not None:
+            encoded_post_title = base64.b64encode(post_expect_title.encode("utf-8")).decode("ascii")
+            cmd += f" --post-expect-title-base64 {shlex.quote(encoded_post_title)}"
+        if input_options:
+            encoded = base64.b64encode(json.dumps(input_options, allow_nan=False).encode("utf-8")).decode("ascii")
+            cmd += f" --input-options-base64 {shlex.quote(encoded)}"
+        if resolved:
+            cmd += f" {shlex.quote(resolved)}"
     try:
         wire = _run(runner, cmd, timeout=90, retry_transport_errors=False)
         results = _parse_result(wire)
@@ -895,8 +913,7 @@ def dismiss_dialogs(
     cmd = f"{env_prefix}{shlex.quote(py)} {shlex.quote(script)} --dismiss"
     if resolved:
         cmd += f" {shlex.quote(resolved)}"
-    result = _run(runner, cmd, timeout=15)
-    return _parse_result(result)
+    return _dispatch_x11_action(runner, cmd, timeout=15)
 
 
 def _parse_result(result) -> list[dict[str, Any]]:
@@ -955,8 +972,7 @@ def bootstrap_ciw(
     )
     if resolved:
         cmd += f" {shlex.quote(resolved)}"
-    result = _run(runner, cmd, timeout=20)
-    parsed = _parse_result(result)
+    parsed = _dispatch_x11_action(runner, cmd, timeout=20)
     selected = [
         item for item in parsed
         if window_id in (

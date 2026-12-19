@@ -17,7 +17,9 @@ class Runner:
         self.response = '{"status":"prepared"}'
         self.returncode = 0
 
-    def run_command(self, command, timeout=None):
+    def run_command(self, command, timeout=None, *, retry_transport_errors=True):
+        if command.startswith("printf "):
+            assert retry_transport_errors is False
         self.commands.append((command, timeout))
         if command.startswith(("mkdir", "test -r")) or "vb_ensure_dir" in command:
             return SimpleNamespace(returncode=0, stdout="", stderr="")

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from virtuoso_bridge import daemon_auth
-from virtuoso_bridge.models import ExecutionStatus, VirtuosoResult
+from virtuoso_bridge.models import CompletionStatus, ExecutionStatus, VirtuosoResult
 from virtuoso_bridge.virtuoso.dialogs import DialogBlockedError
 
 if TYPE_CHECKING:
@@ -121,7 +121,8 @@ class RequestOps:
     def _unknown(handle: RequestHandle, message: str, *, phase: str,
                  request_sent: bool | None = None) -> VirtuosoResult:
         return VirtuosoResult(
-            status=ExecutionStatus.ERROR, errors=[message],
+            status=ExecutionStatus.ERROR, errors=[message], request_id=handle.request_id,
+            completion=CompletionStatus.TIMED_OUT_UNKNOWN,
             warnings=["Do not repeat the operation. Query the original request receipt and reconcile design/run state."],
             metadata={"request_handle": handle.model_dump(), "outcome": "unknown",
                       "request_state": "unknown", "phase": phase,
@@ -131,6 +132,8 @@ class RequestOps:
     def _result(self, handle: RequestHandle, receipt: _Receipt, *, submission: bool = False) -> VirtuosoResult:
         if receipt.state == "completed":
             result = self._owner._parse_response(receipt.response, 0)
+            result.request_id = handle.request_id
+            result.completion = CompletionStatus.CONFIRMED
             result.metadata.update(
                 request_handle=handle.model_dump(), request_state="completed",
                 outcome="completed", request_sent=True,
@@ -142,6 +145,7 @@ class RequestOps:
         )
         result.metadata["request_state"] = receipt.state
         if submission and receipt.state in ("busy", "rejected"):
+            result.completion = CompletionStatus.NOT_DISPATCHED
             result.metadata.update(outcome="not_started", request_sent=False)
             result.warnings = []
         return result
@@ -184,6 +188,7 @@ class RequestOps:
                 raise ValueError("Recoverable execution must match the guarded CIW")
         except Exception as exc:
             return VirtuosoResult(status=ExecutionStatus.ERROR, errors=[str(exc)],
+                                  completion=CompletionStatus.NOT_DISPATCHED,
                                   metadata={"request_sent": False, "outcome": "not_started"})
 
         # A lost submit acknowledgement is uncertain, not permission to submit again.

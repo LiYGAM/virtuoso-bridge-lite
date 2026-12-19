@@ -162,7 +162,7 @@ def _wait_receipt(manager, request_id: str, state: str = "completed") -> dict:
 def test_defaults_are_bounded_and_keep_receipts_for_one_hour() -> None:
     assert DEFAULT_TTL_SECONDS >= 3600
     assert DEFAULT_MAX_FINISHED >= 128
-    assert DEFAULT_MAX_FRAME_BYTES == 8 * 1024 * 1024
+    assert DEFAULT_MAX_FRAME_BYTES == 16 * 1024 * 1024
     assert DEFAULT_MAX_CACHE_BYTES == 32 * 1024 * 1024
 
 
@@ -632,7 +632,7 @@ def test_legacy_lane_stays_owned_until_watchdog_decision_finishes(monkeypatch, t
         interrupt=lambda: signals.append("verified-owner"),
     ))
 
-    def read_frame(read_one):
+    def read_frame(read_one, max_frame_bytes=None):
         response_read.set()
         return b"\x023"
 
@@ -693,7 +693,7 @@ def test_finished_legacy_call_ignores_already_started_timer(daemon_name, read_fa
     stream = types.SimpleNamespace(write=lambda data: len(data), flush=lambda: None)
     stream.buffer = stream
 
-    def read_frame(read_one):
+    def read_frame(read_one, max_frame_bytes=None):
         if read_fails:
             raise ExecutionUncertain("pipe closed")
         return b"\x023"
@@ -704,7 +704,7 @@ def test_finished_legacy_call_ignores_already_started_timer(daemon_name, read_fa
         "os": types.SimpleNamespace(kill=lambda *args: signals.append(args)),
         "signal": types.SimpleNamespace(SIGINT=2), "virtuoso_pid": 1,
         "_prepare_skill": lambda code, tag=None: (b"request", None),
-        "read_response_frame": read_frame, "_REPLY_TAGS": False,
+        "read_response_frame": read_frame, "_REPLY_TAGS": False, "_MAX_RESPONSE_BYTES": DEFAULT_MAX_FRAME_BYTES, "FrameTooLarge": RuntimeError,
         "RequestNotStarted": RequestNotStarted, "ExecutionUncertain": ExecutionUncertain,
     }
     tree = ast.parse((_resources() / daemon_name).read_text(encoding="ascii"))
@@ -813,7 +813,7 @@ def test_multiline_file_is_deleted_at_once_when_answered_or_never_sent(
 
     monkeypatch.setattr(module.sys, "stdout", types.SimpleNamespace(
         buffer=types.SimpleNamespace(write=write, flush=lambda: None)))
-    monkeypatch.setattr(module, "read_response_frame", lambda read_one: b"\x02t")
+    monkeypatch.setattr(module, "read_response_frame", lambda read_one, max_frame_bytes=None: b"\x02t")
     if answered:
         assert module._transmit_and_read("progn(\n  t\n)") == b"\x02t"
     else:
@@ -905,7 +905,7 @@ def test_untagged_daemon_sends_plain_code(monkeypatch, tmp_path) -> None:
     module = _import_daemon(monkeypatch, tmp_path)
     assert json.loads(module._capabilities_body())["reply_tags"] == 0
     written = _use_ciw(monkeypatch, module, lambda n=1: None)
-    monkeypatch.setattr(module, "read_response_frame", lambda read_one: b"\x02" + b"b" * 16)
+    monkeypatch.setattr(module, "read_response_frame", lambda read_one, max_frame_bytes=None: b"\x02" + b"b" * 16)
     # Without tags a body that happens to look like one is returned untouched.
     assert module._transmit_and_read("1+1") == b"\x02" + b"b" * 16
     assert written[0].startswith(b"let(")

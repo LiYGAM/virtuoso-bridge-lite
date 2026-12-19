@@ -14,7 +14,7 @@ from virtuoso_bridge.virtuoso.basic.bridge import VirtuosoClient
 
 
 def _client(monkeypatch, replies):
-    client = VirtuosoClient(host="127.0.0.1", port=9, timeout=5)
+    client = VirtuosoClient(host="127.0.0.1", port=9, timeout=5, daemon_token="ab" * 32)
     sent = []
 
     def once(skill, timeout, deadline, **metadata):
@@ -91,7 +91,7 @@ def test_unsigned_or_tampered_busy_still_raises_auth_error_under_token_auth(monk
         "_exchange_payload",
         lambda payload, deadline: b"\x15BusyError: daemon connection limit reached",
     )
-    res = client.execute_skill("1+1")
+    res = client.execute_skill("1+1", operation_class="read_only")
     assert res.status == ExecutionStatus.ERROR
     assert "Bridge authentication failed" in res.errors[0]
     assert sleeps == []
@@ -105,7 +105,7 @@ def test_unsigned_or_tampered_busy_still_raises_auth_error_under_token_auth(monk
         return b"\x15" + mac + body
 
     monkeypatch.setattr(client, "_exchange_payload", wrong_signed_busy)
-    res2 = client.execute_skill("1+1")
+    res2 = client.execute_skill("1+1", operation_class="read_only")
     assert res2.status == ExecutionStatus.ERROR
     assert "Bridge authentication failed" in res2.errors[0]
     assert sleeps == []
@@ -117,7 +117,7 @@ def test_unsigned_or_tampered_busy_still_raises_auth_error_under_token_auth(monk
         "_exchange_payload",
         lambda payload, deadline: b"\x15BusyError: daemon connection limit reached",
     )
-    res3 = client.execute_skill("1+1")
+    res3 = client.execute_skill("1+1", operation_class="read_only")
     assert res3.status == ExecutionStatus.ERROR
     assert "Bridge authentication failed" in res3.errors[0]
     assert sleeps == []
@@ -142,7 +142,7 @@ def test_unsigned_or_tampered_busy_still_raises_auth_error_under_token_auth(monk
 
     client2 = VirtuosoClient(host="127.0.0.1", port=9, timeout=5, daemon_token=token)
     monkeypatch.setattr(client2, "_exchange_payload", signed_busy_then_ok)
-    res4 = client2.execute_skill("1+41")
+    res4 = client2.execute_skill("1+41", operation_class="read_only")
     assert res4.status == ExecutionStatus.SUCCESS
     assert res4.output == "42"
     assert res4.metadata["busy_retries"] == 1

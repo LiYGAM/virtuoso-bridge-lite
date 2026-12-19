@@ -338,7 +338,7 @@ def test_save_state_omits_daemon_token(tmp_path, monkeypatch) -> None:
 
 def test_client_with_token_executes(authed_daemon) -> None:
     client = VirtuosoClient(host="127.0.0.1", port=authed_daemon.port, daemon_token=TOKEN)
-    result = client.execute_skill("1+1", timeout=5)
+    result = client.execute_skill("1+1", operation_class="read_only", timeout=5)
     assert result.status is ExecutionStatus.SUCCESS
     assert result.output == '"2"'
     request = authed_daemon.requests[-1]
@@ -350,8 +350,8 @@ def test_client_with_token_executes(authed_daemon) -> None:
 
 def test_handshake_runs_once_and_is_side_effect_free(authed_daemon) -> None:
     client = VirtuosoClient(host="127.0.0.1", port=authed_daemon.port, daemon_token=TOKEN)
-    assert client.execute_skill("1+1", timeout=5).status is ExecutionStatus.SUCCESS
-    assert client.execute_skill("1+2", timeout=5).status is ExecutionStatus.SUCCESS
+    assert client.execute_skill("1+1", operation_class="read_only", timeout=5).status is ExecutionStatus.SUCCESS
+    assert client.execute_skill("1+2", operation_class="read_only", timeout=5).status is ExecutionStatus.SUCCESS
     hellos = [r for r in authed_daemon.requests if r.get("op") == "hello"]
     assert len(hellos) == 1  # cached after the first exchange
     # No capability exchange ever carries executable content.
@@ -412,7 +412,7 @@ def test_token_client_refuses_auth_off_daemon(authoff_daemon) -> None:
 def test_optin_client_talks_to_auth_off_daemon(token_home, authoff_daemon, monkeypatch) -> None:
     monkeypatch.setenv(daemon_auth.UNAUTH_OPTIN_ENV, "1")
     client = VirtuosoClient(host="127.0.0.1", port=authoff_daemon.port, daemon_token=None)
-    result = client.execute_skill("1+1", timeout=5)
+    result = client.execute_skill("1+1", operation_class="read_only", timeout=5)
     assert result.status is ExecutionStatus.SUCCESS
     assert result.output == '"2"'
     assert authoff_daemon.executed == ["1+1"]
@@ -536,7 +536,7 @@ def test_local_mode_client_works_without_ssh(token_home, authed_daemon) -> None:
     # The daemon reads the same file (read-or-create), so it holds the same
     # secret — model that by rebuilding the fixture's daemon on this token.
     authed_daemon.token = client.daemon_token
-    result = client.execute_skill("1+1", timeout=5)
+    result = client.execute_skill("1+1", operation_class="read_only", timeout=5)
     assert result.status is ExecutionStatus.SUCCESS
     assert result.output == '"2"'
 
@@ -1524,7 +1524,7 @@ def test_handshake_carries_virtuoso_pid(authed_daemon) -> None:
     assert client.remote_virtuoso_pid is None
     # The signed capability payload pre-populates the PID: no ipcGetPid()
     # round trip is needed at all.
-    assert client.execute_skill("1+1", timeout=5).status is ExecutionStatus.SUCCESS
+    assert client.execute_skill("1+1", operation_class="read_only", timeout=5).status is ExecutionStatus.SUCCESS
     assert client.remote_virtuoso_pid == 424242
     assert client.get_virtuoso_pid(timeout=5) == 424242
     assert not [r for r in authed_daemon.requests if r.get("skill", "").strip() == "ipcGetPid()"]

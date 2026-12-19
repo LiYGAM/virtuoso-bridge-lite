@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from virtuoso_bridge import VirtuosoClient
+from virtuoso_bridge import CompletionStatus, VirtuosoClient
 from virtuoso_bridge.virtuoso.dialogs import DialogInspection, DialogTarget
 from tests.test_recoverable_daemon import TOKEN, _import_daemon
 
@@ -132,6 +132,8 @@ def test_lost_acknowledgement_recovers_without_another_submission(
         result = client.execute_skill("save()", timeout=2)
         assert result.metadata["phase"] == "submit"
         assert result.metadata["outcome"] == "unknown"
+        assert result.completion == CompletionStatus.TIMED_OUT_UNKNOWN
+        assert result.request_id == result.metadata["request_handle"]["request_id"]
         handle = result.metadata["request_handle"]
     finally:
         release.set()
@@ -143,4 +145,5 @@ def test_lost_acknowledgement_recovers_without_another_submission(
             break
         time.sleep(0.01)
     assert original.ok and original.output == "saved"
+    assert original.completion == CompletionStatus.CONFIRMED
     assert calls == ["save()"]

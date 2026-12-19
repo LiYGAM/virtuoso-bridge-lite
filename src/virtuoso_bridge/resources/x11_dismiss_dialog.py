@@ -1336,6 +1336,8 @@ def audited_window_input(payload):
 
 def _audited_window_input_locked(payload):
     context = payload['context']
+    if not payload.get('display') or payload['display'] != context.get('display'):
+        raise ValueError('input DISPLAY differs from admission')
     request = payload['request']
     if not re.match(r'^[a-z][a-z0-9_-]{0,47}$', context.get('session_id','')):
         raise ValueError('invalid managed session ID')

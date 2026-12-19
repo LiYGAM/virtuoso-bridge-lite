@@ -24,7 +24,7 @@ class FakeRunner:
         self.commands = []
         self.downloads = []
 
-    def run_command(self, command, timeout=None):
+    def run_command(self, command, timeout=None, *, retry_transport_errors=True):
         assert command.startswith("bash -c "), command
         script = shlex.split(command)[2]
         self.commands.append(script)
@@ -147,7 +147,7 @@ def test_screenshot_formats_negative_multimonitor_crop_offsets(gui, tmp_path):
     )
     orig_run = runner.run_command
 
-    def neg_run(command, timeout=None):
+    def neg_run(command, timeout=None, **kwargs):
         res = orig_run(command, timeout=timeout)
         script = shlex.split(command)[2]
         if "xwininfo -id" in script:
@@ -297,7 +297,7 @@ def test_x11_gui_scratch_dir_expands_tilde_remote_and_local(monkeypatch, tmp_pat
     monkeypatch.setenv("VB_CLIENT_ID", "client1")
 
     class _TildeRunner:
-        def run_command(self, command, timeout=None):
+        def run_command(self, command, timeout=None, *, retry_transport_errors=True):
             if "getent" in command:
                 return SimpleNamespace(returncode=0, stdout="/home/remote\n", stderr="")
             return SimpleNamespace(returncode=0, stdout="", stderr="")

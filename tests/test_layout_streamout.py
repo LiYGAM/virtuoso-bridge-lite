@@ -31,11 +31,8 @@ from virtuoso_bridge.virtuoso.layout.streamout import (
 from virtuoso_bridge.virtuoso.layout.xstream import XStreamLogResult
 
 
-# XStream runs on the Virtuoso host and exercises POSIX shell, permission,
-# symlink, and atomic-publication semantics throughout this module.
-pytestmark = pytest.mark.posix
-
-
+# Mark only cases that run POSIX shell commands or publish using POSIX
+# file identity, owner and permission semantics. Parsers are portable.
 Status = ExecutionStatus
 Reason = GdsExportReason
 
@@ -824,6 +821,7 @@ def test_validate_export_inputs_normalizes_paths_and_keeps_name_whitespace(
     home.mkdir()
     stream_map = _write_stream_map(home / "layers.map")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
 
     inputs = _validate_export_inputs(
         " demo",
@@ -1324,6 +1322,7 @@ _E2E_CASES = [
 ]
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("transport", ["local", "remote"])
 @pytest.mark.parametrize(
     ("log_text", "gds", "response", "expected", "hook_calls", "diagnostic"),
@@ -1388,6 +1387,7 @@ def test_export_gds_classifies_outcomes_identically_for_both_transports(
             assert result.errors[0] in published_log
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("transport", ["local", "remote"])
 def test_export_gds_polls_generic_error_until_zero_count_completion(
     clock: _FakeClock,
@@ -1422,6 +1422,7 @@ def test_export_gds_polls_generic_error_until_zero_count_completion(
     assert clock.sleeps == [0.25]
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("transport", ["local", "remote"])
 def test_export_gds_recovery_hook_runs_once_after_progress_and_only_warns(
     clock: _FakeClock,
@@ -1518,6 +1519,7 @@ def test_export_gds_publication_failure_never_replaces_old_gds(
 # Local transport.
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize(
     ("timeout", "skill_timeout", "expected_skill_timeout"),
     [(4.0, 2.0, 2.0), (2.0, 5.0, 1.0)],
@@ -1578,6 +1580,7 @@ def test_export_gds_local_success_stages_sibling_run_and_publishes_log_first(
     assert clock.sleeps == []
 
 
+@pytest.mark.posix
 def test_export_gds_localhost_tunnel_shape_uses_local_filesystem(
     monkeypatch: pytest.MonkeyPatch,
     clock: _FakeClock,
@@ -1631,6 +1634,7 @@ def test_export_gds_structures_ssh_runner_getter_failure(
     assert any("runner discovery failed" in error for error in result.errors)
 
 
+@pytest.mark.posix
 def test_export_gds_uses_fresh_run_dir_per_export_and_never_reports_stale_output(
     clock: _FakeClock,
     stream_map: Path,
@@ -1655,6 +1659,7 @@ def test_export_gds_uses_fresh_run_dir_per_export_and_never_reports_stale_output
     assert output_path.read_bytes() == _OLD_GDS
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize(
     ("fault", "timed_out", "launched", "log_published", "diagnostic"),
     [
@@ -1735,6 +1740,7 @@ def test_export_gds_local_staging_failures_are_structured(
         assert clock.sleeps == [pytest.approx(1e308)]
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize(
     ("deadline_hit", "expected", "published_log"),
     [
@@ -1803,6 +1809,7 @@ def test_export_gds_finalization_reserve_bounds_publication(
         assert log_path.read_text(encoding="utf-8") == published_log
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("oversleeps", [False, True])
 def test_export_gds_observes_completion_only_before_total_deadline(
     monkeypatch: pytest.MonkeyPatch,
@@ -1876,6 +1883,7 @@ def test_export_gds_structures_surrogate_diagnostic_encoding_error(
 _COMPLETED_STAGING = (_SUCCESS_LOG, b"must-not-publish", None)
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize(
     ("point", "change", "initial", "expected", "published_log"),
     [
@@ -2096,6 +2104,7 @@ def test_export_gds_retries_gds_copy_when_source_changes(
     assert not tuple(output_path.parent.rglob(".vbp-*.tmp"))
 
 
+@pytest.mark.posix
 def test_export_gds_uses_read_snapshot_size_for_parse_and_publication(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2134,6 +2143,7 @@ def test_export_gds_uses_read_snapshot_size_for_parse_and_publication(
     assert output_path.read_bytes() == b"snapshot-gds"
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize(
     ("cleanup_policy", "scenario", "run_dir_retained"),
     [
@@ -2211,6 +2221,7 @@ _CLEANUP_SKIPPED = "cleanup skipped because the export deadline expired"
 _LOCAL_CLEANUP_FAILED = ("local XStream cleanup failed", "cleanup denied")
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize(
     ("cleanup_policy", "fault", "run_dir_retained", "warnings"),
     [
@@ -2318,6 +2329,7 @@ def test_export_gds_local_cleanup_problems_only_warn(
 # Atomic file publication.
 
 
+@pytest.mark.posix
 def test_publish_file_uses_temporary_sibling_and_cleans_it_on_replace_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2418,6 +2430,7 @@ def test_publish_file_refuses_unsafe_replacement_and_removes_temporary(
 # Remote transport: shell commands executed by the remote host.
 
 
+@pytest.mark.posix
 def test_remote_sentinel_reports_missing_artifacts_with_exit_zero(
     tmp_path: Path,
 ) -> None:
@@ -2435,6 +2448,7 @@ def test_remote_sentinel_reports_missing_artifacts_with_exit_zero(
         assert digest_tool not in command
 
 
+@pytest.mark.posix
 def test_remote_sentinel_keeps_log_text_inside_random_frame(tmp_path: Path) -> None:
     lines = [f"line {index}" for index in range(205)]
     lines[-2] = f"{_TOKEN} GDS_SIZE 999"
@@ -2457,6 +2471,7 @@ def test_remote_sentinel_keeps_log_text_inside_random_frame(tmp_path: Path) -> N
     assert (observation.gds_present, observation.gds_size) == (True, 9)
 
 
+@pytest.mark.posix
 def test_remote_sentinel_parser_fails_closed_on_dynamic_log_end_collision(
     tmp_path: Path,
 ) -> None:
@@ -2472,6 +2487,7 @@ def test_remote_sentinel_parser_fails_closed_on_dynamic_log_end_collision(
         streamout._parse_remote_poll_output(completed.stdout, _TOKEN)
 
 
+@pytest.mark.posix
 def test_remote_sentinel_bounds_long_single_line_and_keeps_completion(
     tmp_path: Path,
 ) -> None:
@@ -2490,6 +2506,7 @@ def test_remote_sentinel_bounds_long_single_line_and_keeps_completion(
     assert streamout.parse_xstream_log(observation.log_text).completed is True
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("failed_tail_args", ["-c 131073", "-c 131072", "-n 200"])
 def test_remote_sentinel_propagates_each_tail_read_failure(
     tmp_path: Path,
@@ -2526,6 +2543,7 @@ def test_remote_sentinel_propagates_each_tail_read_failure(
     assert not list(log_path.parent.glob(f".{_TOKEN}.*"))
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("digest_tool", ["sha256sum", "shasum", "openssl"])
 def test_remote_finalization_sentinel_uses_sha256_fallbacks(
     tmp_path: Path,
@@ -2624,6 +2642,7 @@ def test_remote_sentinel_parser_fails_closed_on_malformed_protocol(
         )
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("scenario", ["symlink", "wrong_owner", "unsafe_mode"])
 def test_remote_stage_command_secures_private_chain(
     tmp_path: Path,
@@ -2667,6 +2686,7 @@ def test_remote_stage_command_secures_private_chain(
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("remove_run", [False, True])
 def test_remote_delete_command_revalidates_chain_before_exact_remove(
     tmp_path: Path,
@@ -2891,6 +2911,7 @@ def test_remote_prefinal_budget_expiry_before_skill_makes_no_more_calls(
 # Remote transport: polling, download and publication.
 
 
+@pytest.mark.posix
 def test_remote_export_downloads_log_then_gds_and_publishes_atomically(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2974,6 +2995,7 @@ def test_remote_poll_timeout_stops_without_call_after_expiry(
     assert clock.sleeps == []
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize(
     ("marker", "failure"),
     [
@@ -3069,6 +3091,7 @@ _REMOTE_RACES = [
 ]
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize(
     (
         "log_text",
@@ -3126,6 +3149,7 @@ def test_remote_finalization_publishes_only_current_validated_artifacts(
         assert any("rm -f " in command for command, _ in client.ssh_runner.calls)
 
 
+@pytest.mark.posix
 def test_remote_log_republish_failure_drops_stale_path_and_keeps_current_log(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3171,6 +3195,7 @@ def test_remote_log_republish_failure_drops_stale_path_and_keeps_current_log(
     assert output_path.read_bytes() == _OLD_GDS
 
 
+@pytest.mark.posix
 def test_remote_validator_budget_expiry_blocks_gds_commit(
     monkeypatch: pytest.MonkeyPatch,
     clock: _FakeClock,
@@ -3262,6 +3287,7 @@ def test_remote_download_temp_cleanup_runs_after_deadline(
 _OK = CommandResult(0, "", "")
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize(
     (
         "cleanup_policy",
@@ -3359,6 +3385,7 @@ def test_remote_cleanup_policy_reports_exact_retention_state(
         assert any("GDS transfer failed" in error for error in result.errors)
 
 
+@pytest.mark.posix
 def test_remote_cleanup_budget_exhaustion_sends_no_cleanup_command(
     monkeypatch: pytest.MonkeyPatch,
     clock: _FakeClock,
